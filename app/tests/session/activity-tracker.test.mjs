@@ -201,6 +201,22 @@ test('staleness: the tool coming back restarts the clock; idle and done are neve
   assert.equal(t.current().state, 'done')
 })
 
+test('staleness: title-driven braille spinner stays working across sweeps while tool is present, then clears after exit', () => {
+  const { t, changes } = tracker(false)
+  t.feed(title('⠋ agy task'))
+  assert.equal(t.current().state, 'working')
+  assert.equal(t.needsStaleCheck(), true)
+  t.checkStale(true, 0)
+  t.checkStale(true, 3000)
+  t.checkStale(true, 10000)
+  t.checkStale(true, 20000)
+  assert.equal(t.current().state, 'working')
+  t.checkStale(false, 25000)
+  t.checkStale(false, 25001 + STALE_AFTER_MS)
+  assert.equal(t.current().state, 'shell')
+  assert.deepEqual(changes, [{ state: 'working' }, { state: 'shell' }])
+})
+
 test('coalesced emitter sends only the latest value, skips round trips and flushes on demand', async () => {
   const sent = []
   const emit = createCoalescedEmitter((a) => sent.push(a), 20)

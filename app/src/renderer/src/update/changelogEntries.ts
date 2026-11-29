@@ -8,6 +8,12 @@ export interface ChangelogEntry {
 /** Local release notes used by About and the update dialog fallback. */
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: '0.8.5',
+    date: '2026-11-29',
+    zh: ['修复运行 Antigravity CLI（`agy`，含本机、shell/WSL 包装或 SSH 远端会话）时，标签页“工作中”转圈图标在定时巡检后被误清回普通 shell 状态的问题。'],
+    en: ['Fixed the working tab spinner clearing back to a plain shell during periodic staleness sweeps while Antigravity CLI (`agy`) runs natively, via shell/WSL wrappers, or over SSH.']
+  },
+  {
     version: '0.8.4',
     date: '2026-11-08',
     zh: ['改善多个后台标签同时输出时的输入响应；后台输出分片解析，减少会话保存和进程检查对主线程的影响。'],

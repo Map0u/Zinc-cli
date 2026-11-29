@@ -5,11 +5,12 @@ import { getProcessCommandLine, getProcessStartedMs } from "../processCwd";
 import {
   AI_CLI_TOOLS,
   identifyToolFromCommandLine,
+  isAntigravityCommandLine,
   type AiCliTool,
 } from "../../shared/aiCliTools";
 
 export type DetectedTool = AiCliTool | null;
-export { identifyToolFromCommandLine, AI_CLI_TOOLS };
+export { identifyToolFromCommandLine, isAntigravityCommandLine, AI_CLI_TOOLS };
 
 export interface ProcessRow {
   pid: number;
@@ -283,4 +284,26 @@ export function detectActiveToolMatch(
 
 export function detectActiveTool(shellPid: number | null): DetectedTool {
   return detectActiveToolMatch(shellPid)?.tool ?? null;
+}
+
+/** True when a shell has any known AI CLI (including Antigravity `agy`) running below it. */
+export function hasActiveActivityTool(
+  shellPid: number | null,
+  rows = snapshotProcesses(),
+): boolean {
+  if (
+    !Number.isSafeInteger(shellPid) ||
+    (shellPid ?? 0) <= 0 ||
+    rows.length === 0
+  )
+    return false;
+
+  for (const candidate of descendants(rows, shellPid!)) {
+    const commandLine = getProcessCommandLine(candidate.pid);
+    if (!commandLine) continue;
+    if (identifyToolFromCommandLine(commandLine) !== null || isAntigravityCommandLine(commandLine)) {
+      return true;
+    }
+  }
+  return false;
 }

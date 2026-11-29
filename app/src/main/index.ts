@@ -29,6 +29,7 @@ import { ClaudeSessionBindings } from "./services/ClaudeSessionBindings";
 import { UpdaterService } from "./services/UpdaterService";
 import {
   detectActiveToolMatch,
+  hasActiveActivityTool,
   snapshotProcesses,
 } from "./services/ToolDetector";
 import { PasteImageService, toWslPath } from "./services/PasteImageService";
@@ -651,7 +652,8 @@ function detectForegroundTool(id: string, pid: number | null): AiCliTool | null 
 // process snapshot as the renderer's foreground-tool query.
 const ACTIVITY_SWEEP_MS = 2500;
 function isAiToolRunning(id: string, shellPid: number): boolean {
-  return detectForegroundTool(id, shellPid) !== null;
+  if (detectForegroundTool(id, shellPid) !== null) return true;
+  return hasActiveActivityTool(shellPid, recentProcessSnapshot());
 }
 setInterval(() => ptyManager.sweepActivity(isAiToolRunning), ACTIVITY_SWEEP_MS).unref();
 

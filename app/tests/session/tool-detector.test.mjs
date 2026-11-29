@@ -45,7 +45,13 @@ await build({
     }
   }]
 })
-const { identifyToolFromCommandLine, detectActiveToolMatch, snapshotProcesses } = await import(pathToFileURL(outfile))
+const {
+  identifyToolFromCommandLine,
+  isAntigravityCommandLine,
+  detectActiveToolMatch,
+  hasActiveActivityTool,
+  snapshotProcesses
+} = await import(pathToFileURL(outfile))
 
 test.after(() => {
   delete globalThis.detectorFixture
@@ -117,4 +123,47 @@ test('Windows snapshot errors throw instead of looking like a valid empty table'
   }
   native.next = () => false
   assert.deepEqual(snapshotProcesses(), [{ pid: 42, ppid: 10, exe: 'codex.exe' }])
+})
+
+test('recognizes Antigravity native agy, shell/WSL wrappers, and SSH remote agy without altering AiCliTool', () => {
+  const nativeAgy = '"C:\\Tools\\agy\\bin\\agy.exe" --dangerously-skip-permissions'
+  const psWrapper = 'pwsh.exe -NoProfile -File "C:\\Tools\\agy\\agy.ps1"'
+  const sshAgy = '"C:\\WINDOWS\\System32\\OpenSSH\\ssh.exe" -o ServerAliveInterval=30 -t dev-box -- bash -lc "\'export PATH=\'\\\'\'/usr/local/bin:/usr/bin\'\\\'\'; cd \'\\\'\'/mnt/work/proj\'\\\'\' || exit 97; exec agy \'\\\'\'--dangerously-skip-permissions\'\\\'\'\'"'
+  const sshDirectAgy = 'ssh.exe -t dev-box /usr/local/bin/agy'
+  const sshTunnelOnly = 'ssh.exe -f -N -R 127.0.0.1:17897:127.0.0.1:7897 dev-box'
+  const sshEchoAgy = 'ssh.exe dev-box -- bash -lc "echo agy"'
+
+  assert.equal(isAntigravityCommandLine(nativeAgy), true)
+  assert.equal(isAntigravityCommandLine(psWrapper), true)
+  assert.equal(isAntigravityCommandLine(sshAgy), true)
+  assert.equal(isAntigravityCommandLine(sshDirectAgy), true)
+  assert.equal(isAntigravityCommandLine('cmd /c agy.exe'), true)
+  assert.equal(isAntigravityCommandLine('wsl.exe -d Ubuntu -- agy'), true)
+  assert.equal(isAntigravityCommandLine(sshTunnelOnly), false)
+  assert.equal(isAntigravityCommandLine(sshEchoAgy), false)
+  assert.equal(isAntigravityCommandLine('pwsh.exe -Command "Write-Output \'agy\'"'), false)
+
+  // Must not change AiCliTool detection (keeps SessionTool & clipboard ESC v routing intact).
+  assert.equal(identifyToolFromCommandLine(nativeAgy), null)
+  assert.equal(identifyToolFromCommandLine(sshAgy), null)
+
+  const nativeRows = fixture([
+    { pid: 10, ppid: 1, exe: 'pwsh.exe' },
+    { pid: 20, ppid: 10, exe: 'agy.exe' }
+  ], { 20: nativeAgy })
+  assert.equal(detectActiveToolMatch(10, nativeRows), null)
+  assert.equal(hasActiveActivityTool(10, nativeRows), true)
+
+  const sshRows = fixture([
+    { pid: 10, ppid: 1, exe: 'pwsh.exe' },
+    { pid: 25, ppid: 10, exe: 'ssh.exe' }
+  ], { 25: sshAgy })
+  assert.equal(detectActiveToolMatch(10, sshRows), null)
+  assert.equal(hasActiveActivityTool(10, sshRows), true)
+
+  const idleRows = fixture([
+    { pid: 10, ppid: 1, exe: 'pwsh.exe' },
+    { pid: 30, ppid: 10, exe: 'ssh.exe' }
+  ], { 30: sshTunnelOnly })
+  assert.equal(hasActiveActivityTool(10, idleRows), false)
 })

@@ -6,6 +6,12 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-11-29
+
+### Fixed
+
+- Keep the tab activity spinner alive while Antigravity CLI (`agy`) is running natively, inside a shell/WSL wrapper, or over SSH, instead of clearing the working indicator back to a plain shell during periodic staleness sweeps.
+
 ## [0.8.4] - 2026-11-08
 
 ### Changed
