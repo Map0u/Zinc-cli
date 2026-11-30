@@ -23,7 +23,7 @@ function load(path) {
   return module.exports
 }
 
-const { autoGroupRail, foldProjectKey, normalizeRail, buildRailItems, renameGroup, createGroup, moveTabs, toggleCollapsed } = load(
+const { autoGroupRail, canGroupTabAutomatically, groupTabByProject, foldProjectKey, normalizeRail, buildRailItems, renameGroup, createGroup, moveTabs, toggleCollapsed } = load(
   'src/renderer/src/tabs/tabGroups.ts'
 )
 
@@ -415,9 +415,107 @@ test('a tab that cd-ed to a non-project folder leaves its auto group; one with n
 })
 
 test('a manual tab, or one in a user-named group, is not pulled out by a non-project cwd', () => {
-  const away = { projectRoot: null, projectName: null, cwd: 'C:\Scratch' }
+  const away = { projectRoot: null, projectName: null, cwd: 'C:\\Scratch' }
   const manual = { tabs: [tab('a', 'g', { manual: true }), tab('b', 'g')], groups: [auto('g', A)] }
   assert.equal(autoGroupRail(manual, new Map([['a', away]]), counter()).tabs[0].groupId, 'g')
   const named = { tabs: [tab('a', 'g'), tab('b', 'g')], groups: [grp('g', { name: 'Mine' })] }
   assert.equal(autoGroupRail(named, new Map([['a', away]]), counter()), named)
+})
+
+test('groupTabByProject: clicking Group automatically on a tab in a manual/renamed group moves it into its project group', () => {
+  const API = 'C:\\Work\\API'
+  const MOD = 'C:\\Work\\ProjectB'
+  const state = {
+    tabs: [
+      tab('t1', 'g-ps', { manual: true }),
+      tab('t2', 'g-ps', { manual: true }),
+      tab('t3', undefined, { manual: true }),
+      tab('t4', 'g-mod', { manual: true })
+    ],
+    groups: [
+      grp('g-ps', { name: 'Scripts', key: foldProjectKey('C:\\Work\\Scripts') }),
+      grp('g-mod', { name: 'PB', key: foldProjectKey(MOD) })
+    ]
+  }
+  const contexts = ctx({ t1: 'C:\\Work\\Scripts', t2: API, t3: API, t4: MOD })
+  const out = groupTabByProject(state, 't2', contexts, counter('grp-'))
+  assert.equal(shape(out), '[g-ps: t1] [grp-1: t2 t3] [g-mod: t4]')
+  assert.deepEqual(out.groups.find((g) => g.id === 'grp-1'), {
+    id: 'grp-1',
+    collapsed: false,
+    auto: true,
+    key: foldProjectKey(API),
+    title: 'API'
+  })
+  assert.equal(out.tabs.find((t) => t.id === 't2').manual, undefined)
+  assert.equal(out.tabs.find((t) => t.id === 't3').manual, undefined)
+})
+
+test('groupTabByProject: a solo tab with no existing group creates a persistent keyed group that later attracts same-project tabs', () => {
+  const SOLO = 'C:\\Work\\SoloApp'
+  const state = {
+    tabs: [tab('t1', 'g-ps', { manual: true }), tab('t2', 'g-ps', { manual: true })],
+    groups: [auto('g-ps', 'C:\\Work\\Scripts')]
+  }
+  const contexts = ctx({ t1: 'C:\\Work\\Scripts', t2: SOLO })
+  const out = groupTabByProject(state, 't2', contexts, counter('grp-'))
+  // g-ps dropped to 1 tab and dissolved (auto: true); t2 gets its own persistent keyed group.
+  assert.equal(shape(out), 't1 [grp-1: t2]')
+  assert.deepEqual(out.groups, [
+    { id: 'grp-1', collapsed: false, auto: false, key: foldProjectKey(SOLO), title: 'SoloApp' }
+  ])
+  assert.equal(out.tabs.find((t) => t.id === 't2').manual, undefined)
+  // Running background autoGroupRail keeps the solo keyed group and lets a new same-project tab join it.
+  assert.equal(autoGroupRail(out, contexts, counter('m-')), out)
+  const withPartner = { tabs: [...out.tabs, tab('t3')], groups: out.groups }
+  const joined = autoGroupRail(withPartner, ctx({ t1: 'C:\\Work\\Scripts', t2: SOLO, t3: SOLO }), counter('m-'))
+  assert.equal(shape(joined), 't1 [grp-1: t2 t3]')
+  // If the solo tab cd's away to another project, the stale keyed group stops attracting old-project tabs.
+  const movedAway = autoGroupRail(
+    withPartner,
+    ctx({ t1: 'C:\\Work\\Scripts', t2: 'C:\\Work\\Other', t3: SOLO }),
+    counter('m-')
+  )
+  assert.equal(shape(movedAway), 't1 [grp-1: t2] t3')
+})
+
+test('groupTabByProject: joins an existing keyed user-named group even when all its current members are manual', () => {
+  const MOD = 'C:\\Work\\ProjectB'
+  const state = {
+    tabs: [tab('t1', 'g-mod', { manual: true }), tab('t2', 'g-mod', { manual: true }), tab('t3', undefined, { manual: true })],
+    groups: [grp('g-mod', { name: 'PB', key: foldProjectKey(MOD) })]
+  }
+  const out = groupTabByProject(state, 't3', ctx({ t1: MOD, t2: MOD, t3: MOD }), counter('grp-'))
+  assert.equal(shape(out), '[g-mod: t1 t2 t3]')
+  assert.equal(out.groups.length, 1)
+  assert.equal(out.tabs.find((t) => t.id === 't3').manual, undefined)
+})
+
+test('groupTabByProject: pulls same-project tabs out of a mismatched auto group without stealing from a different user-named group', () => {
+  const API = 'C:\\Work\\API'
+  const state = {
+    tabs: [
+      tab('t1', 'g-ps', { manual: true }),
+      tab('t2', 'g-ps', { manual: true }),
+      tab('t3', 'g-ps', { manual: true }),
+      tab('t4', 'g-mine', { manual: true })
+    ],
+    groups: [
+      auto('g-ps', 'C:\\Work\\Scripts'),
+      grp('g-mine', { name: 'Pinned Work' })
+    ]
+  }
+  const contexts = ctx({ t1: 'C:\\Work\\Scripts', t2: API, t3: API, t4: API })
+  const out = groupTabByProject(state, 't2', contexts, counter('grp-'))
+  assert.equal(shape(out), 't1 [grp-1: t2 t3] [g-mine: t4]')
+})
+
+test('canGroupTabAutomatically: offers the action for ungrouped or mismatched-group project tabs, not already-matched free tabs', () => {
+  const groups = [auto('g-a', A), grp('g-b', { name: 'Beta', key: foldProjectKey(B) })]
+  assert.equal(canGroupTabAutomatically(tab('t1', 'g-a'), groups, { projectRoot: A, projectName: 'Alpha' }, true), false)
+  assert.equal(canGroupTabAutomatically(tab('t1', 'g-a', { manual: true }), groups, { projectRoot: A, projectName: 'Alpha' }, true), true)
+  assert.equal(canGroupTabAutomatically(tab('t2'), groups, { projectRoot: A, projectName: 'Alpha' }, true), true)
+  assert.equal(canGroupTabAutomatically(tab('t3', 'g-b'), groups, { projectRoot: A, projectName: 'Alpha' }, true), true)
+  assert.equal(canGroupTabAutomatically(tab('t4'), groups, undefined, true), false)
+  assert.equal(canGroupTabAutomatically(tab('t2'), groups, { projectRoot: A, projectName: 'Alpha' }, false), false)
 })

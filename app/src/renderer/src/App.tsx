@@ -34,8 +34,10 @@ import { MAX_GROUP_KEY_LENGTH, MAX_TAB_TITLE_LENGTH, type RestorePayload } from 
 import { moveItem } from './tabs/tabDragOrder'
 import {
   autoGroupRail,
+  canGroupTabAutomatically,
   createGroup,
   groupOnto,
+  groupTabByProject,
   dissolveGroup,
   moveGroup,
   moveGroupStep,
@@ -119,11 +121,6 @@ interface AddTabOptions {
   shellLabel?: string
   /** A duplicate lands right after its source and joins the source's group. */
   insertAfterId?: string
-}
-
-function withoutManual(tab: Tab): Tab {
-  const { manual: _manual, ...rest } = tab
-  return rest
 }
 
 /** One entry of the rail's context menus. */
@@ -492,10 +489,11 @@ export default function App() {
     let items = 3
     let extras = 0
     if (kind === 'tab') {
-      const own = tabsRef.current.find((tab) => tab.id === id)?.groupId
+      const targetTab = tabsRef.current.find((tab) => tab.id === id)
+      const own = targetTab?.groupId
       const others = groupsRef.current.filter((group) => group.id !== own).length
-      const manual = tabsRef.current.find((tab) => tab.id === id)?.manual === true && autoGroupOn
-      items = 3 + (own ? 1 : 0) + (manual ? 1 : 0) + others
+      const showAutoGroup = canGroupTabAutomatically(targetTab, groupsRef.current, tabContextStore.get(id), autoGroupOn)
+      items = 3 + (own ? 1 : 0) + (showAutoGroup ? 1 : 0) + others
       extras = 9 + (others > 0 ? 9 + 24 : 0)
     }
     setTabContextMenu({
@@ -634,9 +632,21 @@ export default function App() {
     if (autoGroupOn && sessionReady) autoGroupSchedulerRef.current?.poke()
   }, [autoGroupOn, sessionReady])
 
-  /** Hands a tab back to automation: it follows its project again after the usual quiet period. */
+  /** Immediately groups a tab (and eligible same-project partners) by its resolved project path. */
   function groupAutomatically(tabId: string): void {
-    setTabs((prev) => prev.map((item) => (item.id === tabId && item.manual ? withoutManual(item) : item)))
+    const current: RailState<Tab> = { tabs: tabsRef.current, groups: groupsRef.current }
+    const contexts = new Map<string, AutoGroupContext>()
+    for (const tab of current.tabs) {
+      const context = tabContextStore.get(tab.id)
+      if (context) contexts.set(tab.id, context)
+    }
+    const grouped = groupTabByProject(current, tabId, contexts, { newGroupId: () => `grp-${nextGroupIdRef.current++}` })
+    const next = grouped === current ? current : revealTab(grouped.tabs, grouped.groups, tabId)
+    if (next !== current) {
+      const play = railHandleRef.current?.captureFlip()
+      flushSync(() => setRail((prev) => (prev.tabs === current.tabs && prev.groups === current.groups ? next : prev)))
+      play?.()
+    }
     autoGroupSchedulerRef.current?.poke()
   }
 
@@ -1019,6 +1029,12 @@ export default function App() {
     t('ShellDetecting')
   const railWidth = clampRailWidth(railWidthLive ?? settings?.RailWidth ?? RAIL_WIDTH_DEFAULT)
   const menuTab = tabContextMenu?.kind === 'tab' ? tabs.find((tab) => tab.id === tabContextMenu.id) : undefined
+  const menuCanGroupAuto = canGroupTabAutomatically(
+    menuTab,
+    groups,
+    menuTab ? tabContextStore.get(menuTab.id) : undefined,
+    autoGroupOn
+  )
   const menuGroup = tabContextMenu?.kind === 'group' ? groups.find((group) => group.id === tabContextMenu.id) : undefined
 
   function endRailResize(pointerId: number, finalWidth: number): void {
@@ -1332,7 +1348,7 @@ export default function App() {
                   {t('RemoveFromGroup')}
                 </MenuItem>
               )}
-              {menuTab?.manual && autoGroupOn && (
+              {menuCanGroupAuto && (
                 <MenuItem
                   onClick={() => {
                     closeTabContextMenu(true)

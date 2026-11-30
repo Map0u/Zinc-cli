@@ -100,6 +100,12 @@ function withoutGroup<T extends RailTabBase>(tab: T): T {
   return rest as T
 }
 
+function withoutManualFlag<T extends RailTabBase>(tab: T): T {
+  if (!('manual' in tab)) return tab
+  const { manual: _dropped, ...rest } = tab
+  return rest as T
+}
+
 /**
  * Brings any `tabs` / `groups` pair back to a state that satisfies the five
  * invariants (see the file comment). Idempotent; returns the inputs themselves
@@ -598,10 +604,21 @@ export function autoGroupRail<T extends RailTabBase>(
   const done = (): RailState<T> => (tabs === state.tabs && groups === state.groups ? state : { tabs, groups })
   const byId = new Map(groups.map((group) => [group.id, group]))
 
-  // Who can take a bucket: the first group per key, a user-named one with a free member before an auto one.
+  // Who can take a bucket: the first group per key, a user-named one with a free member
+  // whose known project root still matches (or has no contradicting project root) before an auto one.
   const freeMembers = new Map<string, number>()
+  const namedKeyAlive = new Map<string, boolean>()
   for (const tab of tabs) {
-    if (tab.groupId !== undefined && !tab.manual) freeMembers.set(tab.groupId, (freeMembers.get(tab.groupId) ?? 0) + 1)
+    if (tab.groupId === undefined || tab.manual) continue
+    freeMembers.set(tab.groupId, (freeMembers.get(tab.groupId) ?? 0) + 1)
+    const group = byId.get(tab.groupId)
+    if (group && !group.auto && group.key !== undefined) {
+      const ctx = contexts.get(tab.id)
+      // A free member with no context yet or matching the group's key keeps the keyed group active.
+      if (!ctx || (ctx.projectRoot !== null && foldProjectKey(ctx.projectRoot) === foldProjectKey(group.key))) {
+        namedKeyAlive.set(group.id, true)
+      }
+    }
   }
   const namedByKey = new Map<string, TabGroup>()
   const autoByKey = new Map<string, TabGroup>()
@@ -610,7 +627,7 @@ export function autoGroupRail<T extends RailTabBase>(
     const key = foldProjectKey(group.key)
     if (group.auto) {
       if (!autoByKey.has(key)) autoByKey.set(key, group)
-    } else if ((freeMembers.get(group.id) ?? 0) > 0 && !namedByKey.has(key)) {
+    } else if ((freeMembers.get(group.id) ?? 0) > 0 && namedKeyAlive.get(group.id) === true && !namedByKey.has(key)) {
       namedByKey.set(key, group)
     }
   }
@@ -664,4 +681,121 @@ export function autoGroupRail<T extends RailTabBase>(
   const retitled = titles.size === 0 ? groups : groups.map((group) => (titles.has(group.id) ? { ...group, title: titles.get(group.id) } : group))
   if (nextTabs === tabs && retitled === groups && created.length === 0) return done()
   return normalizeRail(nextTabs, created.length === 0 ? retitled : [...retitled, ...created])
+}
+
+/**
+ * Whether the tab context menu should offer "Group automatically".
+ * True when automatic grouping is enabled and the tab is either manually pinned
+ * or has a resolved project root whose group it is not currently in.
+ */
+export function canGroupTabAutomatically(
+  tab: RailTabBase | undefined,
+  groups: readonly TabGroup[],
+  context: AutoGroupContext | undefined,
+  autoGroupOn: boolean
+): boolean {
+  if (!tab || !autoGroupOn) return false
+  if (tab.manual === true) return true
+  if (!context?.projectRoot) return false
+  const key = foldProjectKey(context.projectRoot)
+  const own = tab.groupId === undefined ? undefined : groups.find((group) => group.id === tab.groupId)
+  return !(own && own.key !== undefined && foldProjectKey(own.key) === key)
+}
+
+/**
+ * Explicit user "Group automatically" action for one tab:
+ * - Clears `manual` and immediately groups the tab by its resolved project path,
+ *   even if it currently sits inside a manual or user-renamed group.
+ * - Joins an existing group carrying the same folded project key (including a
+ *   renamed group whose members are all manual), pulling in same-project loose
+ *   tabs and same-project tabs stranded in a different auto group.
+ * - When no group exists for that project yet, creates one immediately — using a
+ *   standard `auto: true` group for 2+ tabs, or a persistent keyed group
+ *   (`auto: false`, `title` set, member unpinned) for a solo tab so `normalizeRail`
+ *   keeps it alive and future tabs in the same folder automatically join it.
+ */
+export function groupTabByProject<T extends RailTabBase>(
+  state: RailState<T>,
+  tabId: string,
+  contexts: ReadonlyMap<string, AutoGroupContext>,
+  options: AutoGroupOptions
+): RailState<T> {
+  const { tabs, groups } = normalizeRail(state.tabs, state.groups)
+  const done = (): RailState<T> => (tabs === state.tabs && groups === state.groups ? state : { tabs, groups })
+  const targetTab = tabs.find((tab) => tab.id === tabId)
+  if (!targetTab) return done()
+
+  const context = contexts.get(tabId)
+  if (!context?.projectRoot) {
+    const leaveGroup = Boolean(context?.cwd) && targetTab.groupId !== undefined
+    if (!('manual' in targetTab) && !leaveGroup) return done()
+    const nextTabs = tabs.map((tab) => {
+      if (tab.id !== tabId) return tab
+      const cleared = withoutManualFlag(tab)
+      return leaveGroup ? withoutGroup(cleared) : cleared
+    })
+    return normalizeRail(nextTabs, groups)
+  }
+
+  const byId = new Map(groups.map((group) => [group.id, group]))
+  const key = foldProjectKey(context.projectRoot)
+  const title = context.projectName ? cleanName(context.projectName) : undefined
+
+  // Prefer an existing keyed user-named group, else an existing keyed auto group.
+  let existingNamed: TabGroup | undefined
+  let existingAuto: TabGroup | undefined
+  for (const group of groups) {
+    if (group.key === undefined || foldProjectKey(group.key) !== key) continue
+    if (group.auto) {
+      if (!existingAuto) existingAuto = group
+    } else if (!existingNamed) {
+      existingNamed = group
+    }
+  }
+  let target = existingNamed ?? existingAuto
+
+  // Collect the clicked tab plus same-project partners that are ungrouped,
+  // unpinned in an auto group, or sitting alongside the clicked tab in the same
+  // mismatched auto group. Never steal a manually placed tab out of a different
+  // group or any tab out of a different user-named group.
+  const clickedOwn = targetTab.groupId === undefined ? undefined : byId.get(targetTab.groupId)
+  const members = new Set<string>([tabId])
+  for (const candidate of tabs) {
+    if (candidate.id === tabId) continue
+    const candidateCtx = contexts.get(candidate.id)
+    if (!candidateCtx?.projectRoot || foldProjectKey(candidateCtx.projectRoot) !== key) continue
+    if (target && candidate.groupId === target.id) continue
+    const own = candidate.groupId === undefined ? undefined : byId.get(candidate.groupId)
+    if (own && !own.auto) continue
+    if (own && candidate.manual && !(clickedOwn?.auto && own.id === clickedOwn.id)) continue
+    members.add(candidate.id)
+  }
+
+  let nextGroups = groups
+  if (!target) {
+    let id = options.newGroupId()
+    while (byId.has(id)) id = options.newGroupId()
+    target = {
+      id,
+      collapsed: false,
+      auto: members.size >= 2,
+      key,
+      ...(title !== undefined ? { title } : {})
+    }
+    nextGroups = [...groups, target]
+  } else if (target.auto && title !== undefined && target.title !== title) {
+    nextGroups = groups.map((group) => (group.id === target!.id ? { ...group, title } : group))
+  }
+
+  let changed = nextGroups !== groups
+  const nextTabs = tabs.map((tab) => {
+    if (!members.has(tab.id)) return tab
+    const cleared = withoutManualFlag(tab)
+    if (cleared === tab && tab.groupId === target!.id) return tab
+    changed = true
+    return { ...cleared, groupId: target!.id }
+  })
+
+  if (!changed) return done()
+  return normalizeRail(nextTabs, nextGroups)
 }

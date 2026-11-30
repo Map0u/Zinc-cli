@@ -609,11 +609,11 @@ test('auto-grouping: off moves nothing, on evaluates again and does not clear ma
   ])
 })
 
-test('auto-grouping: "Group automatically" shows for a manual tab only while the setting is on, and hands the tab back', async () => {
+test('auto-grouping: "Group automatically" shows for manual or misplaced project tabs, and groups immediately with FLIP', async () => {
   const app = await readyApp([{ id: 'tab-1', manual: true }, { id: 'tab-2' }])
   railProps(app).onContextMenu('tab-2', 10, 10)
   app.flush()
-  assert.equal(menuItem(app, 'GroupAutomatically'), null, 'not for a tab automation already owns')
+  assert.equal(menuItem(app, 'GroupAutomatically'), null, 'not for a tab without project context that automation already owns')
   app.events.get('keydown')({ key: 'Escape', preventDefault() {} })
   railProps(app).onContextMenu('tab-1', 10, 10)
   app.flush()
@@ -624,8 +624,72 @@ test('auto-grouping: "Group automatically" shows for a manual tab only while the
   app.flush()
   assert.equal('manual' in app.h.tabs[0], false)
   assert.equal(app.h.scheduler.pokes, pokes + 1)
+
+  // Real regression: clicking Group automatically on a tab in a renamed/wrong group immediately
+  // creates/joins its project group without waiting for the 1.5s scheduler quiet period.
+  const grouped = await readyApp(
+    [
+      { id: 'tab-1', groupId: 'g1', manual: true },
+      { id: 'tab-2', groupId: 'g1', manual: true },
+      { id: 'tab-3', manual: true },
+      { id: 'tab-4' }
+    ],
+    [group('g1', { name: 'Scripts', key: 'c:\\work\\scripts', auto: false })]
+  )
+  grouped.h.contexts.set('tab-1', project('C:\\Work\\Scripts'))
+  grouped.h.contexts.set('tab-2', project('C:\\Work\\API'))
+  grouped.h.contexts.set('tab-3', project('C:\\Work\\API'))
+  grouped.h.contexts.set('tab-4', project('C:\\Work\\SoloProj'))
+  const flips = []
+  railProps(grouped).ref.current = {
+    dragBusy: () => false,
+    captureFlip: () => (flips.push('capture'), () => (flips.push('play'), 2))
+  }
+  railProps(grouped).onContextMenu('tab-2', 10, 10)
+  grouped.flush()
+  const apiItem = menuItem(grouped, 'GroupAutomatically')
+  assert.ok(apiItem)
+  apiItem.props.onClick()
+  grouped.flush()
+  assert.deepEqual(flips, ['capture', 'play'])
+  const apiGroup = grouped.h.groups.find((g) => g.title === 'API')
+  assert.ok(apiGroup, 'API group created immediately')
+  assert.equal(grouped.h.tabs.find((t) => t.id === 'tab-2')?.groupId, apiGroup.id)
+  assert.equal(grouped.h.tabs.find((t) => t.id === 'tab-3')?.groupId, apiGroup.id)
+
+  // Solo ungrouped tab with a project path also offers Group automatically and creates a new group immediately.
+  railProps(grouped).onContextMenu('tab-4', 10, 10)
+  grouped.flush()
+  const soloItem = menuItem(grouped, 'GroupAutomatically')
+  assert.ok(soloItem, 'offered for solo ungrouped tab with project path')
+  soloItem.props.onClick()
+  grouped.flush()
+  const soloGroup = grouped.h.groups.find((g) => g.title === 'SoloProj')
+  assert.ok(soloGroup, 'solo project group created immediately')
+  assert.equal(grouped.h.tabs.find((t) => t.id === 'tab-4')?.groupId, soloGroup.id)
+
+  // Joining a collapsed project group expands it so the active tab is not hidden.
+  const collapsed = await readyApp(
+    [
+      { id: 'tab-1', groupId: 'g1' },
+      { id: 'tab-2', groupId: 'g1' },
+      { id: 'tab-3', manual: true }
+    ],
+    [group('g1', { title: 'API', key: 'c:\\work\\api', auto: true, collapsed: true })]
+  )
+  collapsed.h.contexts.set('tab-1', project('C:\\Work\\API'))
+  collapsed.h.contexts.set('tab-2', project('C:\\Work\\API'))
+  collapsed.h.contexts.set('tab-3', project('C:\\Work\\API'))
+  railProps(collapsed).onContextMenu('tab-3', 10, 10)
+  collapsed.flush()
+  menuItem(collapsed, 'GroupAutomatically').props.onClick()
+  collapsed.flush()
+  assert.equal(collapsed.h.tabs.find((t) => t.id === 'tab-3')?.groupId, 'g1')
+  assert.equal(collapsed.h.groups.find((g) => g.id === 'g1')?.collapsed, false)
+
   // Off: the item is gone.
   const off = await readyApp([{ id: 'tab-1', manual: true }, { id: 'tab-2' }], [], false)
+  off.h.contexts.set('tab-2', project('C:\\Work\\API'))
   railProps(off).onContextMenu('tab-1', 10, 10)
   off.flush()
   assert.equal(menuItem(off, 'GroupAutomatically'), null)
