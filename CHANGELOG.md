@@ -6,6 +6,20 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-11-30
+
+### Added
+
+- Automatic restart session restore for Antigravity CLI (`agy`) across native shells, WSL, and remote sessions: Zinc persists the active `agy` session (exact session ID via open `OSC 7502` or CLI flags, falling back to directory-scoped `agy --continue`) and resumes it with `agy` on restart.
+
+### Changed
+
+- Faster in-app update downloads: disabled serial blockmap differential downloads and added multi-connection parallel HTTP Range chunk downloads with isolated per-worker sessions, SHA-512 verification, proxy support, and safe fallback to standard downloads.
+
+### Fixed
+
+- Right-clicking a tab and choosing **Group automatically** now immediately groups the tab by its project folder — leaving mismatched or manual groups, pulling eligible same-project tabs together, and creating a new project group even when the tab is currently alone.
+
 ## [0.8.5] - 2026-11-29
 
 ### Fixed

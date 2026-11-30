@@ -8,6 +8,20 @@ export interface ChangelogEntry {
 /** Local release notes used by About and the update dialog fallback. */
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: '0.8.6',
+    date: '2026-11-30',
+    zh: [
+      '大幅提速应用内更新下载：关闭逐块串行差分下载，改为多连接并行分片下载（带 SHA-512 校验、代理适配与安全回退），避免单一连接或分片请求拖慢更新速度。',
+      '新增 Antigravity CLI（`agy`）重启自动恢复：支持通过开放协议 `OSC 7502` 或启动参数精确恢复会话，无精确 ID 时按目录自动以 `agy --continue` 续接，兼容本机、WSL 与远端会话。',
+      '修复标签页右键“自动分组”点击无效的问题：现在会立刻按项目路径重新归组——自动退出不匹配的手动分组、合并同路径标签，独苗路径也会立即生成对应分组。'
+    ],
+    en: [
+      'Faster in-app update downloads: replaced slow serial differential downloads with multi-connection parallel Range downloads with SHA-512 verification, proxy support, and safe fallback.',
+      'Added restart session restore for Antigravity CLI (`agy`): resumes exact sessions reported via open `OSC 7502` or CLI flags, or falls back to directory-scoped `agy --continue` across native, WSL, and remote sessions.',
+      'Fixed right-click "Group automatically" doing nothing: tabs now immediately group by project path, leaving mismatched manual groups, pulling eligible same-project tabs together, and creating a new project group even for a single tab.'
+    ]
+  },
+  {
     version: '0.8.5',
     date: '2026-11-29',
     zh: ['修复运行 Antigravity CLI（`agy`，含本机、shell/WSL 包装或 SSH 远端会话）时，标签页“工作中”转圈图标在定时巡检后被误清回普通 shell 状态的问题。'],
