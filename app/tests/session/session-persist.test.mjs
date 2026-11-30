@@ -23,7 +23,9 @@ function bundle(entry, name) {
 }
 
 const {
+  extractAntigravitySessionId,
   extractCodexSessionId,
+  isReportedSessionFresh,
   mergeTabPersistState,
   shouldWriteSessionSnapshot,
   startupCommandForRestore
@@ -947,4 +949,76 @@ test('main accepts snapshots with and without customTitle and rejects bad ones',
   assert.equal(ok([{ id: 'tab-1' }, { id: 'tab-1' }]), false)
   assert.equal(ok([], -1), true)
   assert.equal(ok([{ id: 'tab-1' }], 3), false)
+})
+
+test('extractAntigravitySessionId extracts resume ids across native, WSL, and SSH wrapper command lines', () => {
+  const id = '11111111-2222-4333-8444-555555555555'
+  assert.equal(extractAntigravitySessionId(`agy --resume ${id}`), id)
+  assert.equal(extractAntigravitySessionId(`agy.exe --conversation=${id}`), id)
+  assert.equal(extractAntigravitySessionId(`wsl.exe -d Ubuntu -- agy -r ${id}`), id)
+  assert.equal(
+    extractAntigravitySessionId(
+      `ssh.exe -t remote -- bash -lc "if [ -x /bin/wrap ]; then exec /bin/wrap sub -- agy --dangerously-skip-permissions --resume ${id}; else exec agy --resume ${id}; fi"`
+    ),
+    id
+  )
+  assert.equal(extractAntigravitySessionId('agy --continue'), undefined)
+  assert.equal(extractAntigravitySessionId(`agy -- --resume ${id}`), undefined)
+  assert.equal(extractAntigravitySessionId('agy --resume bad;whoami'), undefined)
+  assert.equal(extractAntigravitySessionId(`echo "agy --resume ${id}"`), undefined)
+})
+
+test('isReportedSessionFresh enforces tool match, id safety, and process start freshness', () => {
+  const id = '11111111-2222-4333-8444-555555555555'
+  const fresh = { tool: SessionTool.Antigravity, sessionId: id, reportedAt: 50_000 }
+  assert.equal(isReportedSessionFresh(fresh, SessionTool.Antigravity, 49_500), id)
+  assert.equal(isReportedSessionFresh(fresh, SessionTool.Antigravity, 50_030), id, 'tiny timer granularity tolerance')
+  assert.equal(isReportedSessionFresh(fresh, SessionTool.Antigravity, 50_500), undefined, 'stale report from earlier launch rejected')
+  assert.equal(isReportedSessionFresh(fresh, SessionTool.Claude, 49_500), undefined, 'wrong tool rejected')
+  assert.equal(isReportedSessionFresh(fresh, SessionTool.Antigravity, null), id)
+  assert.equal(
+    isReportedSessionFresh({ tool: SessionTool.Antigravity, sessionId: 'bad;cmd', reportedAt: 50_000 }, SessionTool.Antigravity, 49_500),
+    undefined
+  )
+})
+
+test('Antigravity restore resumes multiple same-directory tabs by exact id, deduplicates, and guards --continue', () => {
+  const { dir, filePath } = tempSessionFile()
+  try {
+    const dirA = mkdtempSync(join(dir, 'proj-a-'))
+    const dirB = mkdtempSync(join(dir, 'proj-b-'))
+    const id1 = '11111111-1111-4111-8111-111111111111'
+    const id2 = '22222222-2222-4222-8222-222222222222'
+    writeFileSync(
+      filePath,
+      JSON.stringify({
+        Tabs: [
+          { WorkingDirectory: dirA, Tool: SessionTool.Antigravity, ShellId: 'pwsh', SessionId: id1 },
+          { WorkingDirectory: dirA, Tool: SessionTool.Antigravity, ShellId: 'wsl:Ubuntu', SessionId: id2 },
+          // Duplicate exact id in dirA: must not resume twice or fall back to --continue
+          { WorkingDirectory: dirA, Tool: SessionTool.Antigravity, ShellId: 'pwsh', SessionId: id1 },
+          // Unknown tab in dirA while exact ids exist in dirA: must not collide via --continue
+          { WorkingDirectory: dirA, Tool: SessionTool.Antigravity, ShellId: 'pwsh' },
+          // Two unknown tabs in dirB: active or first wins --continue, other opens plain shell
+          { WorkingDirectory: dirB, Tool: SessionTool.Antigravity, ShellId: 'pwsh' },
+          { WorkingDirectory: dirB, Tool: SessionTool.Antigravity, ShellId: 'pwsh' }
+        ],
+        ActiveIndex: 5
+      })
+    )
+    const payload = new SessionStateService(filePath).loadRestorePayload(true, true)
+    assert.deepEqual(
+      payload.tabs.map((tab) => tab.startupCommand),
+      [
+        `agy --resume ${id1}`,
+        `agy --resume ${id2}`,
+        undefined,
+        undefined,
+        undefined,
+        'agy --continue'
+      ]
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

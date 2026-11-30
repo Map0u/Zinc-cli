@@ -32,7 +32,9 @@ export enum SessionTool {
   /** Grok Build CLI (`grok`). */
   Grok = 3,
   /** Kimi Code CLI (`kimi`). */
-  Kimi = 4
+  Kimi = 4,
+  /** Antigravity CLI (`agy`). */
+  Antigravity = 5
 }
 
 /** One row of `session-state.json`'s `Tabs` array (parity §2.4 field names, kept for future WinUI-state import). */

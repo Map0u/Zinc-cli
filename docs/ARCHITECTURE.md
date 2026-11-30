@@ -94,9 +94,27 @@ the extra fields. Tabs are still restored by index.
 `SettingsService` stores normalized settings in Electron's per-user `userData`
 directory. `SessionStateService` stores tab order, active tab, working
 directories, tab group names, membership and collapsed state, and last-seen AI CLI
-metadata for optional restore. The snapshot
+metadata for optional restore (including Codex, Claude Code, Grok, Kimi, and
+Antigravity `agy`). The snapshot
 is rewritten on a short running-app interval, after tab-list changes, and on
 quit, so a crash or power loss does not depend on a clean `before-quit`.
+
+For cross-platform, SSH-, and WSL-friendly exact conversation restore without
+coupling Zinc to host-specific files or wrappers, `PtyManager` also listens for
+an optional in-band `OSC 7502` session-identity report on the PTY stream:
+
+- `ESC ] 7502 ; tool=<name>:session=<id> (ST | BEL)` binds a safe conversation
+  id (`[A-Za-z0-9][A-Za-z0-9_-]{7,127}`) for an allowlisted tool that supports
+  exact-id restore (`agy` / `antigravity`, `claude` / `claude-code`, `codex`).
+- `ESC ] 7502 ; [tool=<name>:]clear (ST | BEL)` clears the reported id (an
+  unknown `tool=` value is ignored rather than clearing other tools).
+- Reports are only accepted during persistence when the live descendant process
+  tree confirms the matching tool is running and the report arrived after that
+  process started (explicit resume flags on the CLI command line take
+  precedence over OSC reports); arbitrary commands or paths are never accepted
+  over OSC. Note that interactive remote shells where the CLI process is not
+  visible to the host process tree do not trigger host-side auto-resume.
+
 Clipboard images are pasted straight to a native AI CLI by default (main types
 the CLI's image-paste key and the CLI reads the clipboard itself); only the
 fallback (plain shell, WSL, or the `ImagePaste: 'file'` setting) saves them

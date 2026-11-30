@@ -247,17 +247,25 @@ export class SessionStateService {
       // priority; duplicate rows reopen as plain shells.
       const sessionIds = new Map<number, string>()
       const claimedIds = new Set<string>()
+      const duplicateExact = new Set<number>()
       const priority = [activeIndex, ...tabsRaw.map((_, index) => index)].filter((index) => index >= 0)
       for (const index of priority) {
         const t = tabsRaw[index]
-        if (t?.Tool !== SessionTool.Claude && t?.Tool !== SessionTool.Codex) continue
+        if (
+          t?.Tool !== SessionTool.Claude &&
+          t?.Tool !== SessionTool.Codex &&
+          t?.Tool !== SessionTool.Antigravity
+        ) continue
         // Windows hook settings and session files are not accessible from a
         // WSL Claude. A stale stored id must not be passed into Linux Claude.
         if (t.Tool === SessionTool.Claude && t.ShellId?.startsWith('wsl:')) continue
         const id = t.SessionId
         if (typeof id !== 'string' || !isSafeSessionId(id)) continue
         const key = `${t?.Tool}\u0000${id.toLowerCase()}`
-        if (claimedIds.has(key)) continue
+        if (claimedIds.has(key)) {
+          duplicateExact.add(index)
+          continue
+        }
         claimedIds.add(key)
         sessionIds.set(index, id)
       }
@@ -299,22 +307,24 @@ export class SessionStateService {
       const hasExactCodexId = [...sessionIds.keys()].some((index) => tabsRaw[index]?.Tool === SessionTool.Codex)
 
       // `--continue` can select a conversation already assigned an exact id
-      // in the same directory. In that mixed group unknown Claude tabs must
-      // reopen as shells rather than silently attaching to someone else's
-      // conversation. All-unknown groups keep the old single-tab fallback.
-      const exactClaudeGroups = new Set<string>()
+      // in the same directory. In that mixed group unknown tabs of that tool
+      // must reopen as shells rather than silently attaching to someone else's
+      // conversation. All-unknown groups keep the single-tab fallback.
+      const exactToolGroups = new Set<string>()
       for (const [index] of sessionIds) {
         const t = tabsRaw[index]
-        if (t?.Tool === SessionTool.Claude) exactClaudeGroups.add(groupCwdFor(cwdFor(t)))
+        if (t?.Tool === SessionTool.Claude || t?.Tool === SessionTool.Antigravity) {
+          exactToolGroups.add(`${t.Tool}\u0000${groupCwdFor(cwdFor(t))}`)
+        }
       }
       const continueWinners = new Set<number>()
       const groupWinner = new Map<string, number>()
       tabsRaw.forEach((t, index) => {
         if (t?.Tool === undefined || t.Tool === SessionTool.None || t.Tool === SessionTool.Codex) return
-        if (sessionIds.has(index) || duplicateClaude.has(index)) return
+        if (sessionIds.has(index) || duplicateClaude.has(index) || duplicateExact.has(index)) return
         const groupCwd = groupCwdFor(cwdFor(t))
-        if (t.Tool === SessionTool.Claude && exactClaudeGroups.has(groupCwd)) return
         const key = `${t.Tool}\u0000${groupCwd}`
+        if (exactToolGroups.has(key)) return
         const current = groupWinner.get(key)
         if (current === undefined || index === activeIndex) groupWinner.set(key, index)
       })

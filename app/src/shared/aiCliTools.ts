@@ -122,33 +122,59 @@ function unquoteOuter(text: string): string {
   return s
 }
 
-function shellScriptInvokesAgy(script: string): boolean {
+function shellScriptAgyArgs(script: string): string[] | null {
   const cleaned = unquoteOuter(script)
-  if (!cleaned) return false
+  if (!cleaned) return null
   for (const rawStmt of cleaned.split(/[;\n]+|\s*(?:&&|\|\|)\s*/)) {
     let stmt = rawStmt.trim()
     if (!stmt) continue
-    while (/^[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S*)\s+/.test(stmt)) {
-      stmt = stmt.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S*)\s+/, '')
+    let changed = true
+    let hadExec = false
+    while (changed) {
+      changed = false
+      const kw = stmt.match(/^(?:then|else|do|elif|!)\s+/i)
+      if (kw) {
+        stmt = stmt.slice(kw[0].length).trim()
+        changed = true
+        continue
+      }
+      const assign = stmt.match(/^[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S*)\s+/)
+      if (assign) {
+        stmt = stmt.slice(assign[0].length).trim()
+        changed = true
+        continue
+      }
+      const prefix = stmt.match(/^(exec|command|env)\s+/i)
+      if (prefix) {
+        if (prefix[1].toLowerCase() === 'exec') hadExec = true
+        stmt = stmt.slice(prefix[0].length).trim()
+        changed = true
+      }
     }
-    if (/^exec\s+/i.test(stmt)) stmt = stmt.replace(/^exec\s+/i, '').trim()
     const tokens = argumentsOf(stmt)
-    if (tokens.length > 0 && isAgyExecutable(tokens[0])) return true
+    if (tokens.length === 0) continue
+    if (isAgyExecutable(tokens[0])) return tokens
+    // Generic `exec <wrapper> [args...] -- agy [args...]` launcher pattern.
+    if (hadExec) {
+      const sep = tokens.indexOf('--')
+      if (sep > 0 && sep + 1 < tokens.length && isAgyExecutable(tokens[sep + 1])) {
+        return tokens.slice(sep + 1)
+      }
+    }
   }
-  return false
+  return null
 }
 
 /**
- * Recognizes Antigravity CLI (`agy`) invocations — native `agy`, shell/WSL
- * wrappers, or an SSH session launching remote `agy` — so the tab activity
- * staleness sweep keeps spinner states alive without altering `SessionTool`
- * or clipboard `ESC v` paste routing.
+ * Extracts the `agy` argv vector from a native `agy`, shell/WSL wrapper, or
+ * SSH command line launching remote `agy`. Returns `null` when the command line
+ * does not invoke `agy`.
  */
-export function isAntigravityCommandLine(commandLine: string): boolean {
-  function invocation(args: string[], depth: number): boolean {
-    if (depth > 4 || args.length === 0) return false
+export function findAntigravityInvocationArgs(commandLine: string): string[] | null {
+  function invocation(args: string[], depth: number): string[] | null {
+    if (depth > 4 || args.length === 0) return null
     const executable = imageName(args[0])
-    if (isAgyExecutable(args[0])) return true
+    if (isAgyExecutable(args[0])) return args
 
     if (/^(?:cmd)(?:\.exe)?$/.test(executable)) {
       const command = args.findIndex((arg, i) => i > 0 && /^\/(?:c|k)$/i.test(arg))
@@ -156,7 +182,10 @@ export function isAntigravityCommandLine(commandLine: string): boolean {
     }
     if (/^(?:pwsh|powershell)(?:\.exe)?$/.test(executable)) {
       const file = args.findIndex((arg, i) => i > 0 && /^(?:-file|-f)$/i.test(arg))
-      if (file >= 0) return isAgyExecutable(args[file + 1] ?? '')
+      if (file >= 0) {
+        const target = args[file + 1] ?? ''
+        return isAgyExecutable(target) ? args.slice(file + 1) : null
+      }
       const command = args.findIndex((arg, i) => i > 0 && /^(?:-command|-c)$/i.test(arg))
       if (command >= 0) return invocation(argumentsOf(args.slice(command + 1).join(' ')), depth + 1)
     }
@@ -164,7 +193,7 @@ export function isAntigravityCommandLine(commandLine: string): boolean {
       const command = args.findIndex((arg, i) => i > 0 && /^-.*c$/.test(arg))
       if (command >= 0) {
         const body = args.slice(command + 1).join(' ')
-        return shellScriptInvokesAgy(body) || invocation(argumentsOf(body), depth + 1)
+        return shellScriptAgyArgs(body) ?? invocation(argumentsOf(body), depth + 1)
       }
     }
     if (/^wsl(?:\.exe)?$/.test(executable)) {
@@ -187,13 +216,22 @@ export function isAntigravityCommandLine(commandLine: string): boolean {
         break
       }
       // Skip destination `[user@]host` and optional `--` before remote command.
-      if (i >= args.length) return false
+      if (i >= args.length) return null
       i++
       if (args[i] === '--') i++
-      if (i >= args.length) return false
-      return invocation(args.slice(i), depth + 1) || shellScriptInvokesAgy(args.slice(i).join(' '))
+      if (i >= args.length) return null
+      return invocation(args.slice(i), depth + 1) ?? shellScriptAgyArgs(args.slice(i).join(' '))
     }
-    return false
+    return null
   }
   return invocation(argumentsOf(commandLine), 0)
+}
+
+/**
+ * Recognizes Antigravity CLI (`agy`) invocations — native `agy`, shell/WSL
+ * wrappers, or an SSH session launching remote `agy` — for tab activity
+ * keep-alive and session restore without altering clipboard `ESC v` routing.
+ */
+export function isAntigravityCommandLine(commandLine: string): boolean {
+  return findAntigravityInvocationArgs(commandLine) !== null
 }

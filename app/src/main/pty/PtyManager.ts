@@ -13,6 +13,14 @@ import { buildIsolatedShellSpawn } from "../services/shellHistoryIsolation";
 import { createActivityTracker, createCoalescedEmitter } from "./activityTracker";
 import type { ActivityTracker, CoalescedEmitter } from "./activityTracker";
 import { createShellCwdReader } from "./shellCwdReport";
+import { createSessionIdentityReader } from "./sessionIdentityReport";
+import type { SessionTool } from "../../shared/sessionState";
+
+export interface ReportedSessionIdentity {
+  tool: SessionTool;
+  sessionId: string;
+  reportedAt: number;
+}
 
 interface Session {
   proc: pty.IPty;
@@ -21,6 +29,8 @@ interface Session {
   resolvedCwd: string;
   /** The most recent PowerShell prompt report, which unlike the PEB follows Set-Location. */
   reportedCwd: string | null;
+  /** The most recent in-band OSC 7502 session identity reported by an AI CLI in this PTY. */
+  reportedSession: ReportedSessionIdentity | null;
   /** Unique for this spawn, so stale hook reports from an earlier PTY cannot bind to a reused tab id. */
   runId: string;
   /** `WebContents.id` of the renderer that owns this session, for lifecycle cleanup. */
@@ -181,6 +191,7 @@ export class PtyManager {
         port: mainPort,
         resolvedCwd: cwd,
         reportedCwd: null,
+        reportedSession: null,
         runId,
         senderId: sender.id,
         disposables: [],
@@ -219,8 +230,27 @@ export class PtyManager {
         }
       };
       const recordCwd = shellProfile.kind === "powershell"
-        ? createShellCwdReader((reported) => { session.reportedCwd = reported; })
+        ? createShellCwdReader((reported) => {
+            session.reportedCwd = reported;
+            // A fresh PowerShell prompt OSC 7 means control returned to the
+            // shell, so any earlier CLI's in-band OSC 7502 identity is stale.
+            session.reportedSession = null;
+          })
         : () => {};
+      const recordSessionIdentity = createSessionIdentityReader((event) => {
+        if (event.type === "set") {
+          session.reportedSession = {
+            tool: event.tool,
+            sessionId: event.sessionId,
+            reportedAt: Date.now(),
+          };
+        } else if (
+          event.tool === undefined ||
+          session.reportedSession?.tool === event.tool
+        ) {
+          session.reportedSession = null;
+        }
+      });
       const dataDisposable = proc.onData((data: string) => {
         // A kill() may have already flipped `closed` and closed `port1` by the
         // time some already-buffered data drains through node-pty's pipe —
@@ -228,6 +258,7 @@ export class PtyManager {
         if (session.closed) return;
         const reportedBefore = session.reportedCwd;
         recordCwd(data);
+        recordSessionIdentity(data);
         this.onOutput(id, session.reportedCwd !== reportedBefore);
         session.activity.feed(data);
         const buf = Buffer.from(data, "utf8");
@@ -428,6 +459,15 @@ export class PtyManager {
 
   getRunIdInternal(id: string): string | null {
     return this.sessions.get(id)?.runId ?? null;
+  }
+
+  getReportedSessionInternal(id: string): ReportedSessionIdentity | null {
+    return this.sessions.get(id)?.reportedSession ?? null;
+  }
+
+  clearReportedSessionInternal(id: string): void {
+    const session = this.sessions.get(id);
+    if (session) session.reportedSession = null;
   }
 
   /** A tab can spawn before the renderer's next tab-list snapshot reaches main. */

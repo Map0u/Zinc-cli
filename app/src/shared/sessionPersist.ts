@@ -2,7 +2,7 @@
 // restore-command selection. Kept dependency-free so unit tests can load it
 // without Electron or native process inspection.
 
-import { identifyToolFromCommandLine } from './aiCliTools'
+import { findAntigravityInvocationArgs, identifyToolFromCommandLine } from './aiCliTools'
 import { SessionTool } from './sessionState'
 
 /** In-memory last-known-good row for one live tab id. */
@@ -65,6 +65,49 @@ export function extractCodexSessionId(commandLine: string): string | undefined {
   const id = next === '--session' || next === '--session-id' ? args[cliIndex + 3] : next
   if (!id || /^(last|continue)$/i.test(id)) return undefined
   return isSafeSessionId(id) ? id : undefined
+}
+
+/**
+ * Best-effort Antigravity (`agy`) conversation id from a descendant command
+ * line (`--resume <id>`, `--conversation <id>`, `-r <id>`, including `=` form
+ * and shell/WSL/SSH wrappers).
+ */
+export function extractAntigravitySessionId(commandLine: string): string | undefined {
+  const args = findAntigravityInvocationArgs(commandLine)
+  if (!args) return undefined
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--') break
+    if (arg === '--resume' || arg === '--conversation' || arg === '-r') {
+      const next = args[i + 1]
+      return next && isSafeSessionId(next) ? next : undefined
+    }
+    const eq = arg.match(/^(?:--resume|--conversation|-r)=(.+)$/)
+    if (eq) {
+      return isSafeSessionId(eq[1]) ? eq[1] : undefined
+    }
+  }
+  return undefined
+}
+
+/**
+ * True when an in-band OSC 7502 report belongs to the live CLI process being
+ * persisted: tools must match, the id must be safe, and when the process start
+ * time is known the report must have arrived after that process launched (with
+ * a small tolerance for clock/timer granularity).
+ */
+export function isReportedSessionFresh(
+  reported: { tool: SessionTool; sessionId: string; reportedAt: number } | null | undefined,
+  matchTool: SessionTool,
+  matchStartedMs: number | null,
+  skewToleranceMs = 50
+): string | undefined {
+  if (!reported || reported.tool !== matchTool) return undefined
+  if (!isSafeSessionId(reported.sessionId)) return undefined
+  if (matchStartedMs !== null && reported.reportedAt < matchStartedMs - skewToleranceMs) {
+    return undefined
+  }
+  return reported.sessionId
 }
 
 /**
@@ -276,11 +319,13 @@ export function startupCommandForRestore(
   // could only ever restore the newest one.
   if (sid) {
     if (tool === SessionTool.Claude) return `claude --resume ${sid}${claudeSettingsArg}`
+    if (tool === SessionTool.Antigravity) return `agy --resume ${sid}`
     return undefined
   }
   if (!options.allowContinue) return undefined
   if (tool === SessionTool.Claude) return `claude --continue${claudeSettingsArg}`
   if (tool === SessionTool.Grok) return 'grok --continue'
   if (tool === SessionTool.Kimi) return 'kimi --continue'
+  if (tool === SessionTool.Antigravity) return 'agy --continue'
   return undefined
 }

@@ -8,6 +8,7 @@ import {
   isAntigravityCommandLine,
   type AiCliTool,
 } from "../../shared/aiCliTools";
+import { SessionTool } from "../../shared/sessionState";
 
 export type DetectedTool = AiCliTool | null;
 export { identifyToolFromCommandLine, isAntigravityCommandLine, AI_CLI_TOOLS };
@@ -284,6 +285,91 @@ export function detectActiveToolMatch(
 
 export function detectActiveTool(shellPid: number | null): DetectedTool {
   return detectActiveToolMatch(shellPid)?.tool ?? null;
+}
+
+export interface SessionToolMatch {
+  tool: SessionTool;
+  pid: number;
+  commandLine: string;
+}
+
+const SESSION_TOOL_PRIORITY: readonly SessionTool[] = [
+  SessionTool.Codex,
+  SessionTool.Claude,
+  SessionTool.Grok,
+  SessionTool.Kimi,
+  SessionTool.Antigravity,
+];
+
+function identifySessionTool(commandLine: string): SessionTool | null {
+  const ai = identifyToolFromCommandLine(commandLine);
+  if (ai === "codex") return SessionTool.Codex;
+  if (ai === "claude") return SessionTool.Claude;
+  if (ai === "grok") return SessionTool.Grok;
+  if (ai === "kimi") return SessionTool.Kimi;
+  if (isAntigravityCommandLine(commandLine)) return SessionTool.Antigravity;
+  return null;
+}
+
+/**
+ * Find the most recently launched persistable AI CLI (including Antigravity
+ * `agy`, native/WSL/SSH) below a terminal shell. Kept separate from
+ * `detectActiveToolMatch` so clipboard `ESC v` paste routing stays unchanged.
+ */
+export function detectActiveSessionToolMatch(
+  shellPid: number | null,
+  rows = snapshotProcesses(),
+  preferredTool?: SessionTool,
+): SessionToolMatch | null {
+  if (
+    !Number.isSafeInteger(shellPid) ||
+    (shellPid ?? 0) <= 0 ||
+    rows.length === 0
+  )
+    return null;
+
+  const candidates = descendants(rows, shellPid!);
+  const rowsByPid = new Map(rows.map((row) => [row.pid, row]));
+  const commandLines = new Map<number, string | null>();
+  const commandFor = (pid: number): string | null => {
+    if (!commandLines.has(pid))
+      commandLines.set(pid, getProcessCommandLine(pid));
+    return commandLines.get(pid) ?? null;
+  };
+
+  let best: { row: ProcessRow; tool: SessionTool; commandLine: string; depth: number; startedAt: number | null } | null = null;
+  for (const candidate of candidates) {
+    const commandLine = commandFor(candidate.pid);
+    if (!commandLine) continue;
+    const tool = identifySessionTool(commandLine);
+    if (tool === null) continue;
+    let depth = 0;
+    let parent = candidate;
+    const visited = new Set<number>();
+    while (parent.pid !== shellPid && !visited.has(parent.pid)) {
+      visited.add(parent.pid);
+      depth++;
+      parent = rowsByPid.get(parent.ppid) ?? { pid: shellPid!, ppid: 0, exe: "" };
+    }
+    const startedAt = candidate.startedAt ?? getProcessStartedMs(candidate.pid);
+    const newer = best && startedAt !== null && best.startedAt !== null && startedAt !== best.startedAt
+      ? startedAt > best.startedAt
+      : best && depth !== best.depth ? depth < best.depth
+      : best && (startedAt === null || best.startedAt === null) && candidate.pid !== best.row.pid
+        ? candidate.pid > best.row.pid
+        : best && preferredTool && tool === preferredTool && best.tool !== preferredTool
+          ? true
+          : best && preferredTool && tool !== preferredTool && best.tool === preferredTool
+            ? false
+            : best ? SESSION_TOOL_PRIORITY.indexOf(tool) < SESSION_TOOL_PRIORITY.indexOf(best.tool) : true;
+    if (newer) best = { row: candidate, tool, commandLine, depth, startedAt };
+  }
+  if (!best) return null;
+  return {
+    tool: best.tool,
+    pid: best.row.pid,
+    commandLine: best.commandLine,
+  };
 }
 
 /** True when a shell has any known AI CLI (including Antigravity `agy`) running below it. */

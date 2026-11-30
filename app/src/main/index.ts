@@ -28,6 +28,7 @@ import { SessionStateService } from "./services/SessionStateService";
 import { ClaudeSessionBindings } from "./services/ClaudeSessionBindings";
 import { UpdaterService } from "./services/UpdaterService";
 import {
+  detectActiveSessionToolMatch,
   detectActiveToolMatch,
   hasActiveActivityTool,
   snapshotProcesses,
@@ -44,8 +45,10 @@ import type { SettingsPatch, ZincSettings } from "../shared/settingsTypes";
 import { SessionTool, isValidRendererSnapshot } from "../shared/sessionState";
 import type { RendererSessionSnapshot } from "../shared/sessionState";
 import {
+  extractAntigravitySessionId,
   extractClaudeAttachJobId,
   extractCodexSessionId,
+  isReportedSessionFresh,
 } from "../shared/sessionPersist";
 import { prepareClaudeRestoreResolver } from "./services/ClaudeBackgroundJobs";
 import type { AiCliTool } from "../shared/aiCliTools";
@@ -1011,22 +1014,6 @@ ipcMain.handle("window:close", () => {
 
 const SESSION_SAVE_BUDGET_MS = 2000;
 
-function toSessionTool(tool: AiCliTool | null): SessionTool {
-  if (tool === "codex") return SessionTool.Codex;
-  if (tool === "claude") return SessionTool.Claude;
-  if (tool === "grok") return SessionTool.Grok;
-  if (tool === "kimi") return SessionTool.Kimi;
-  return SessionTool.None;
-}
-
-function toAiCliTool(tool: SessionTool): AiCliTool | null {
-  if (tool === SessionTool.Codex) return "codex";
-  if (tool === SessionTool.Claude) return "claude";
-  if (tool === SessionTool.Grok) return "grok";
-  if (tool === SessionTool.Kimi) return "kimi";
-  return null;
-}
-
 /**
  * Best-effort session snapshot + write. Tab-list changes debounce a cheap
  * rewrite of last-known rows; the 20s timer and `before-quit` also scan the
@@ -1082,24 +1069,32 @@ function persistSessionState(
     latestSessionSnapshot.activeIndex,
     (id) => ptyManager.getCwdInternal(id),
     (id) => {
-      const preferred = toAiCliTool(
-        sessionStateService.peekLastKnown(id)?.tool ?? SessionTool.None,
-      );
-      const match = detectActiveToolMatch(
-        ptyManager.getPidInternal(id),
+      const preferred =
+        sessionStateService.peekLastKnown(id)?.tool ?? SessionTool.None;
+      const shellPid = ptyManager.getPidInternal(id);
+      const match = detectActiveSessionToolMatch(
+        shellPid,
         processSnapshot,
         preferred,
       );
-      if (!match) return null;
-      // Codex carries `resume <id>` on the command line so it is greppable.
-      // Claude does not — its id is captured from the SessionStart hook Zinc
-      // injects, keyed by the tab's ZINC_TAB_ID (see ClaudeSessionBindings).
-      // The binding must also chain to THIS detected pid so a stale id from a
-      // previous claude in the same tab can't stick to a new one.
+      if (!match) {
+        if (shellPid !== null) ptyManager.clearReportedSessionInternal(id);
+        return null;
+      }
+      const startedMs = getProcessStartedMs(match.pid);
+      const reportedSessionId = isReportedSessionFresh(
+        ptyManager.getReportedSessionInternal(id),
+        match.tool,
+        startedMs,
+      );
+      // Explicit CLI resume arguments win over in-band OSC 7502 reports so
+      // unrelated output on the same PTY cannot replace an explicitly resumed
+      // conversation id. Fresh launches (no id on argv) use OSC 7502 or
+      // Claude's local SessionStart hook (ClaudeSessionBindings).
       const sessionId =
-        match.tool === "codex"
-          ? extractCodexSessionId(match.commandLine)
-          : match.tool === "claude"
+        match.tool === SessionTool.Codex
+          ? extractCodexSessionId(match.commandLine) ?? reportedSessionId
+          : match.tool === SessionTool.Claude
             ? claudeAttachedSessions.get(
                 extractClaudeAttachJobId(match.commandLine) ?? "",
               ) ??
@@ -1107,11 +1102,14 @@ function persistSessionState(
                 id,
                 ptyManager.getRunIdInternal(id),
                 match.pid,
-                getProcessStartedMs(match.pid),
-              )
-            : undefined;
+                startedMs,
+              ) ??
+              reportedSessionId
+            : match.tool === SessionTool.Antigravity
+              ? extractAntigravitySessionId(match.commandLine) ?? reportedSessionId
+              : undefined;
       return {
-        tool: toSessionTool(match.tool),
+        tool: match.tool,
         pid: match.pid,
         ...(sessionId ? { sessionId } : {}),
       };

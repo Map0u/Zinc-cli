@@ -82,7 +82,9 @@ function ensureBound(): Bound | null {
  * process has exited or its handle cannot be opened.
  */
 export function getProcessStartedMs(pid: number): number | null {
-  if (process.platform !== 'win32' || !Number.isSafeInteger(pid) || pid <= 0) return null
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null
+  if (process.platform === 'linux') return getLinuxProcessStartedMs(pid)
+  if (process.platform !== 'win32') return null
   const lib = ensureBound()
   if (!lib) return null
   const handle = lib.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
@@ -229,13 +231,46 @@ function getLinuxProcessCwd(pid: number): string | null {
   }
 }
 
+let linuxBootTimeSec: number | null | undefined
+
+function getLinuxBootTimeSec(): number | null {
+  if (linuxBootTimeSec !== undefined) return linuxBootTimeSec
+  try {
+    const stat = readFileSync('/proc/stat', 'utf8')
+    const match = /^btime\s+(\d+)$/m.exec(stat)
+    linuxBootTimeSec = match ? Number(match[1]) : null
+  } catch {
+    linuxBootTimeSec = null
+  }
+  return linuxBootTimeSec
+}
+
+function getLinuxProcessStartedMs(pid: number): number | null {
+  const btime = getLinuxBootTimeSec()
+  if (btime === null) return null
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const commandEnd = stat.lastIndexOf(') ')
+    if (commandEnd < 0) return null
+    const fields = stat.slice(commandEnd + 2).trim().split(/\s+/)
+    const startTicks = Number(fields[19]) // /proc/<pid>/stat field 22 (100 Hz USER_HZ)
+    if (!Number.isSafeInteger(startTicks) || startTicks < 0) return null
+    return btime * 1000 + startTicks * 10
+  } catch {
+    return null
+  }
+}
+
 function getLinuxProcessCommandLine(pid: number): string | null {
   if (!pid || pid <= 0) return null
   try {
-    const text = readFileSync(`/proc/${pid}/cmdline`, 'utf8')
-      .replace(/\0+/g, ' ')
-      .trim()
-    if (text.length > 0) return text
+    const raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8')
+    const parts = raw.split('\0').filter((part) => part.length > 0)
+    if (parts.length > 0) {
+      return parts
+        .map((part) => (/[\s"']/.test(part) ? `"${part.replace(/"/g, '\\"')}"` : part))
+        .join(' ')
+    }
   } catch {
     // Fall through to /proc/<pid>/comm below.
   }

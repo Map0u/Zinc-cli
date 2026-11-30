@@ -49,6 +49,7 @@ const {
   identifyToolFromCommandLine,
   isAntigravityCommandLine,
   detectActiveToolMatch,
+  detectActiveSessionToolMatch,
   hasActiveActivityTool,
   snapshotProcesses
 } = await import(pathToFileURL(outfile))
@@ -166,4 +167,24 @@ test('recognizes Antigravity native agy, shell/WSL wrappers, and SSH remote agy 
     { pid: 30, ppid: 10, exe: 'ssh.exe' }
   ], { 30: sshTunnelOnly })
   assert.equal(hasActiveActivityTool(10, idleRows), false)
+
+  // Conditional shell script and generic `exec <wrapper> -- agy` launcher patterns.
+  const sshConditionalWrapped =
+    'ssh.exe -t remote-box -- bash -lc "export PATH=/usr/bin; cd /work; if [ -x /usr/local/bin/wrap ]; then exec /usr/local/bin/wrap run -- agy --resume 11111111-2222-4333-8444-555555555555; else exec agy --resume 11111111-2222-4333-8444-555555555555; fi"'
+  assert.equal(isAntigravityCommandLine(sshConditionalWrapped), true)
+  // Must not false-positive on file paths after `--` in non-exec commands like `git diff -- agy`.
+  assert.equal(isAntigravityCommandLine('ssh.exe remote-box -- bash -lc "git diff -- agy"'), false)
+
+  // Session persist detector recognizes Antigravity (Tool = 5) across native and SSH
+  // while leaving detectActiveToolMatch (clipboard ESC v) unchanged.
+  const wrappedRows = fixture([
+    { pid: 10, ppid: 1, exe: 'pwsh.exe' },
+    { pid: 26, ppid: 10, exe: 'ssh.exe' }
+  ], { 26: sshConditionalWrapped })
+  assert.equal(detectActiveToolMatch(10, wrappedRows), null)
+  assert.equal(hasActiveActivityTool(10, wrappedRows), true)
+  const sessionMatch = detectActiveSessionToolMatch(10, wrappedRows)
+  assert.equal(sessionMatch?.tool, 5)
+  assert.equal(sessionMatch?.pid, 26)
+  assert.equal(sessionMatch?.commandLine, sshConditionalWrapped)
 })
