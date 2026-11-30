@@ -46,13 +46,15 @@ const result = await build({
   format: 'esm',
   platform: 'node',
   write: false,
+  external: ['builder-util-runtime'],
+  banner: { js: `import { createRequire } from 'node:module'; const require = createRequire(${JSON.stringify(import.meta.url)});` },
   plugins: [{
     name: 'updater-error-test-doubles',
     setup(builder) {
       builder.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'test-double' }))
       builder.onResolve({ filter: /^electron-updater$/ }, () => ({ path: 'electron-updater', namespace: 'test-double' }))
       builder.onLoad({ filter: /^electron$/, namespace: 'test-double' }, () => ({
-        contents: 'export const app = globalThis.__zincUpdaterTestApp; export class BrowserWindow {}',
+        contents: 'export const app = globalThis.__zincUpdaterTestApp; export class BrowserWindow {}; export const net = {}; export const session = {};',
         loader: 'js'
       }))
       builder.onLoad({ filter: /^electron-updater$/, namespace: 'test-double' }, () => ({

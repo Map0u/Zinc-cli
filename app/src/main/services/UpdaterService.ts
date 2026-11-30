@@ -1,7 +1,12 @@
-import { app, BrowserWindow } from 'electron'
+import { app, BrowserWindow, net, session as electronSession, type Session } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import type { UpdateInfo } from 'builder-util-runtime'
 import type { UpdateState } from '../../shared/updateProtocol'
+import {
+  DEFAULT_UPDATE_CONCURRENCY,
+  parallelUpdateDownload,
+  type UpdateDownload
+} from './parallelUpdateDownload'
 
 type PushState = (state: UpdateState) => void
 
@@ -25,6 +30,36 @@ export class UpdaterService {
     // Discover + download automatically; install only on explicit user action.
     autoUpdater.autoDownload = true
     autoUpdater.autoInstallOnAppQuit = false
+    autoUpdater.disableDifferentialDownload = true
+    autoUpdater.disableWebInstaller = true
+
+    const { httpExecutor } = autoUpdater as typeof autoUpdater & { httpExecutor?: { download: UpdateDownload } }
+    if (typeof httpExecutor?.download === 'function') {
+      const fallbackDownload = httpExecutor.download.bind(httpExecutor)
+      httpExecutor.download = (url, destination, options) => {
+        // netSession is a lazy Electron getter and can only be accessed after app readiness.
+        // Give each concurrent worker its own non-persistent partition so Chromium opens
+        // independent TCP connections instead of coalescing all Range streams onto one HTTP/2 socket.
+        const baseSession = autoUpdater.netSession
+        const workerSessions = resolveWorkerSessions(baseSession)
+        return parallelUpdateDownload(url, destination, options, {
+          fallbackDownload,
+          prepare: workerSessions.length > 0
+            ? async (signal) => {
+                await Promise.all(workerSessions.map((s) => applyEnvironmentProxy(s, url, signal)))
+              }
+            : undefined,
+          request: (target, headers, workerIndex = 0) => {
+            const targetSession = workerSessions.length > 0
+              ? workerSessions[workerIndex % workerSessions.length]
+              : baseSession
+            const request = net.request({ url: target.href, headers, redirect: 'manual', session: targetSession })
+            request.on('login', (authInfo, callback) => autoUpdater.emit('login', authInfo, callback))
+            return request
+          }
+        })
+      }
+    }
 
     autoUpdater.on('checking-for-update', () => this.patch({ status: 'checking', error: null }))
     autoUpdater.on('update-available', (info) => {
@@ -166,6 +201,49 @@ export class UpdaterService {
   private patch(patch: Partial<UpdateState>): void {
     Object.assign(this.state, patch)
     this.pushState(this.getState())
+  }
+}
+
+function resolveWorkerSessions(baseSession: Session | undefined): Session[] {
+  if (!baseSession) return []
+  if (typeof electronSession?.fromPartition !== 'function') return [baseSession]
+  const sessions: Session[] = [baseSession]
+  for (let i = 1; i < DEFAULT_UPDATE_CONCURRENCY; i++) {
+    sessions.push(electronSession.fromPartition(`zinc-updater-worker-${i}`, { cache: false }))
+  }
+  return sessions
+}
+
+async function applyEnvironmentProxy(session: Session, url: URL, signal: AbortSignal): Promise<void> {
+  const http = proxyServer(process.env.HTTP_PROXY ?? process.env.http_proxy)
+  const https = proxyServer(process.env.HTTPS_PROXY ?? process.env.https_proxy) ?? http
+  const noProxy = process.env.NO_PROXY ?? process.env.no_proxy ?? ''
+  if (!(url.protocol === 'https:' ? https : http)) return
+  const proxyRules = [http && `http=${http}`, https && `https=${https}`].filter(Boolean).join(';')
+  try {
+    // Check both the requested host and the release CDN host before applying
+    // environment proxies: if a system PAC routes one host directly and another
+    // through a proxy, leave the OS/PAC policy untouched.
+    const probes = [url.href, 'https://objects.githubusercontent.com/']
+    for (const target of probes) {
+      const proxy = await session.resolveProxy(target)
+      if (signal.aborted || proxy.trim() !== 'DIRECT') return
+    }
+    await session.setProxy({ proxyRules, proxyBypassRules: noProxy })
+  } catch {
+    // The environment proxy is optional. Keep using the updater session if it cannot be configured.
+  }
+}
+
+function proxyServer(value: string | undefined): string | undefined {
+  if (!value?.trim()) return
+  try {
+    const proxy = new URL(value.includes('://') ? value : `http://${value}`)
+    if (proxy.host && ['http:', 'https:', 'socks4:', 'socks5:'].includes(proxy.protocol)) {
+      return `${proxy.protocol}//${proxy.host}`
+    }
+  } catch {
+    // Ignore malformed environment values.
   }
 }
 
