@@ -1059,15 +1059,17 @@ export class TerminalHostRegistry {
   private scheduleBackgroundPump(): void {
     if (this.backgroundWriteOwner) return
     const fast = [...this.hosts.values()].some((entry) =>
-      entry.id !== this.activeId && entry.pendingBytes >= BACKGROUND_QUEUE_HIGH_WATER_BYTES
+      (entry.id === this.activeId && entry.pendingBytes > 0) ||
+      entry.pendingBytes >= BACKGROUND_QUEUE_HIGH_WATER_BYTES
     )
     if (this.backgroundPumpTimer !== null) {
       if (!fast || this.backgroundPumpFast) return
-      // A queue crossed the high watermark after a normal timer was armed.
+      // A queue crossed the high watermark or became active after a normal timer was armed.
       window.clearTimeout(this.backgroundPumpTimer)
     }
     this.backgroundPumpFast = fast
-    // Timers continue when a minimized window stops receiving animation frames.
+    // Main disables Chromium background throttling so this timer continues
+    // draining offscreen/minimized queues instead of replaying history on focus.
     this.backgroundPumpTimer = window.setTimeout(() => {
       this.backgroundPumpTimer = null
       this.pumpBackgroundOutput()
@@ -1093,13 +1095,10 @@ export class TerminalHostRegistry {
       return
     }
 
-    const budget = candidate.id !== this.activeId && candidate.pendingBytes >= BACKGROUND_QUEUE_HIGH_WATER_BYTES
+    const budget = (candidate.id === this.activeId || candidate.pendingBytes >= BACKGROUND_QUEUE_HIGH_WATER_BYTES)
       ? BACKGROUND_BACKLOG_BUDGET_BYTES : BACKGROUND_FRAME_BUDGET_BYTES
-    const size = Math.min(budget, candidate.pendingBytes)
-    const first = candidate.pendingChunks.shift()
-    if (!first) return
-    const chunk = first.byteLength <= size ? first : this.slicePendingChunk(first, size)
-    if (chunk.byteLength < first.byteLength) candidate.pendingChunks.unshift(first.subarray(chunk.byteLength))
+    const chunk = this.takePendingBytes(candidate, Math.min(budget, candidate.pendingBytes))
+    if (!chunk) return
     candidate.pendingBytes -= chunk.byteLength
     if (candidate.pendingBytes < BACKGROUND_QUEUE_HIGH_WATER_BYTES / 2) candidate.queueHighWaterLogged = false
     candidate.writeInFlight = true
@@ -1114,6 +1113,51 @@ export class TerminalHostRegistry {
       this.finishPendingExitNotices()
       if (this.hasPendingBackgroundOutput()) this.scheduleBackgroundPump()
     })
+  }
+
+  /**
+   * Coalesces consecutive small chunks up to `limit` bytes so bursts of tiny
+   * TUI/spinner frames drain in budgeted batches instead of replaying one
+   * chunk per timer tick.
+   */
+  private takePendingBytes(entry: HostEntry, limit: number): Uint8Array | null {
+    const queue = entry.pendingChunks
+    if (queue.length === 0 || limit <= 0) return null
+    const first = queue[0]
+    if (first.byteLength > limit) {
+      const piece = this.slicePendingChunk(first, limit)
+      queue[0] = first.subarray(piece.byteLength)
+      return piece
+    }
+    if (queue.length === 1 || first.byteLength === limit) {
+      queue.shift()
+      return first
+    }
+    let total = 0
+    let count = 0
+    while (count < queue.length && total + queue[count].byteLength <= limit) {
+      total += queue[count].byteLength
+      count += 1
+    }
+    let tail: Uint8Array | null = null
+    if (count < queue.length && limit - total >= 64) {
+      const remaining = limit - total
+      const next = queue[count]
+      const sliced = this.slicePendingChunk(next, remaining)
+      if (sliced.byteLength > 0 && sliced.byteLength < next.byteLength) {
+        tail = sliced
+        queue[count] = next.subarray(sliced.byteLength)
+      }
+    }
+    const merged = new Uint8Array(total + (tail ? tail.byteLength : 0))
+    let offset = 0
+    for (let i = 0; i < count; i += 1) {
+      merged.set(queue[i], offset)
+      offset += queue[i].byteLength
+    }
+    if (tail) merged.set(tail, offset)
+    if (count > 0) queue.splice(0, count)
+    return merged
   }
 
   /** Prefer a nearby newline; otherwise cut before a UTF-8 continuation and not after ESC. */

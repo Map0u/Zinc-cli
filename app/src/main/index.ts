@@ -81,6 +81,12 @@ if (testUserDataOverride) {
   app.setPath("userData", isolatedUserData);
 }
 
+// Keep renderer timers running when Zinc is minimized or covered by a
+// fullscreen window so background/occluded tabs keep draining xterm's VT
+// parser in memory instead of accumulating megabytes to replay on refocus.
+app.commandLine.appendSwitch("disable-background-timer-throttling");
+app.commandLine.appendSwitch("disable-renderer-backgrounding");
+
 // CDP debug port — dev only, never enabled in a packaged build or preview.
 if (isDev) {
   app.commandLine.appendSwitch("remote-debugging-port", "9336");
@@ -297,6 +303,7 @@ function createWindow(): BrowserWindow {
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
   };
 

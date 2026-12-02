@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
@@ -315,4 +316,51 @@ test('GPU rendering is opt-in: the visible host follows the setting and only it 
   registry.applyOptions({ gpuRendering: true })
   assert.equal(entry.webgl, null)
   assert.equal(entry.geometryDirty, true)
+})
+
+test('coalesces many small queued chunks into budgeted writes and upgrades active backlog drain to 256 KiB / 4 ms', () => {
+  const timers = []
+  const { registry, term } = createHost()
+  window.setTimeout = (fn, delay) => { timers.push({ fn, delay, cancelled: false }); return timers.length }
+  window.clearTimeout = (id) => { if (timers[id - 1]) timers[id - 1].cancelled = true }
+  const entry = registry.hosts.get('tab-1')
+  registry.setActiveHost(null)
+
+  // Simulate 200 tiny TUI/spinner chunks (~50 KiB total) arriving while hidden.
+  for (let i = 0; i < 200; i += 1) {
+    const chunk = new Uint8Array(256).fill(65 + (i % 26))
+    registry.writePtyOutput(entry, chunk)
+  }
+  assert.equal(timers.length, 1)
+  assert.equal(timers[0].delay, 16)
+
+  // Background pump coalesces consecutive small chunks up to the 24 KiB frame budget
+  // rather than replaying one 256-byte chunk per 16 ms tick.
+  timers[0].fn()
+  assert.equal(term.output.length, 1)
+  assert.equal(term.output[0].byteLength, 24 * 1024)
+  term.callbacks.shift()()
+  assert.equal(timers.length, 2)
+  assert.equal(timers[1].delay, 16)
+
+  // Switching to the tab cancels the 16 ms timer and upgrades immediately to 4 ms / 256 KiB.
+  registry.setActiveHost('tab-1')
+  assert.equal(timers[1].cancelled, true)
+  assert.equal(timers.length, 3)
+  assert.equal(timers[2].delay, 4)
+
+  // Remaining ~26 KiB drains in a single coalesced write under the 256 KiB active catch-up budget.
+  timers[2].fn()
+  assert.equal(term.output.length, 2)
+  assert.equal(term.output[1].byteLength, 200 * 256 - 24 * 1024)
+  term.callbacks.shift()()
+  assert.equal(entry.pendingBytes, 0)
+  assert.equal(entry.pendingChunks.length, 0)
+})
+
+test('main window disables Chromium background throttling so hidden/occluded tabs keep draining', () => {
+  const mainSource = readFileSync(join(root, 'src/main/index.ts'), 'utf8')
+  assert.match(mainSource, /appendSwitch\(["']disable-background-timer-throttling["']\)/)
+  assert.match(mainSource, /appendSwitch\(["']disable-renderer-backgrounding["']\)/)
+  assert.match(mainSource, /backgroundThrottling:\s*false/)
 })
