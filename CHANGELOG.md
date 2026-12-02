@@ -6,6 +6,13 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-02
+
+### Fixed
+
+- Stop Chromium background timer throttling and renderer backgrounding (`backgroundThrottling: false`) so minimized or fullscreen-occluded Zinc windows continue draining xterm's VT parser in memory instead of accumulating megabytes of output that replay like fast-forward on refocus.
+- Coalesce consecutive small queued chunks up to the scheduler byte budget instead of shifting one tiny chunk per timer tick, and immediately upgrade an activated tab's backlog catch-up to the 256 KiB / 4 ms fast path so returning to a busy tab stays immediately interactive.
+
 ## [0.8.6] - 2026-11-30
 
 ### Added

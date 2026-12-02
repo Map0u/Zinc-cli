@@ -8,6 +8,18 @@ export interface ChangelogEntry {
 /** Local release notes used by About and the update dialog fallback. */
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: '0.8.7',
+    date: '2026-12-02',
+    zh: [
+      '修复终端最小化或被全屏应用遮挡后切回时像快进一样回放过往历史并卡死交互的问题：禁用 Chromium 后台定时器与渲染进程降频，让终端在后台持续消化内存缓冲而不堆积历史帧。',
+      '优化后台与切回时的输出队列排空：将大量细碎输出分片按配额合并写入（不再逐片按帧回放），且切换到有积压的标签页时立刻提升至 256 KiB / 4 ms 高速追赶，切回即刻可操作。'
+    ],
+    en: [
+      'Fixed terminals replaying past output like fast-forward and freezing input after returning from minimization or a fullscreen window: disabled Chromium background timer throttling and renderer backgrounding so hidden tabs keep draining in memory.',
+      'Improved backlog catch-up when returning to busy tabs: coalesces bursts of small queued chunks up to the byte budget instead of draining one chunk per tick, and immediately promotes an activated tab to the 256 KiB / 4 ms catch-up path.'
+    ]
+  },
+  {
     version: '0.8.6',
     date: '2026-11-30',
     zh: [
