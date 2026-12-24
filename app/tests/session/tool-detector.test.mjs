@@ -188,3 +188,122 @@ test('recognizes Antigravity native agy, shell/WSL wrappers, and SSH remote agy 
   assert.equal(sessionMatch?.pid, 26)
   assert.equal(sessionMatch?.commandLine, sshConditionalWrapped)
 })
+
+test('recognizes SSH remote Claude/Codex/Grok/Kimi for activity liveness only', () => {
+  const posixQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`
+  const winQuote = (value) => `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`
+  const sshBashLc = (script, shell = 'bash') =>
+    `"C:\\WINDOWS\\System32\\OpenSSH\\ssh.exe" -o ServerAliveInterval=30 -o ConnectTimeout=10 -t dev-box -- ${shell} -lc ${winQuote(posixQuote(script))}`
+
+  const sshBashClaude = sshBashLc(
+    [
+      'export PATH="/home/example/.local/bin:$PATH"',
+      'export HOME=/home/example',
+      'export LANG=C.UTF-8',
+      'unset SSH_TTY SSH_CONNECTION',
+      `export NO_PROXY=${posixQuote('localhost,127.0.0.1,::1,192.0.2.10')}`,
+      `if ! ss -lnt 2>/dev/null | grep -q ${posixQuote('127\\.0\\.0\\.1:43120 ')}; then systemctl --user start example-proxy.service >/dev/null 2>&1 || true; fi`,
+      `cd ${posixQuote('/srv/work/proj')} || { echo ${posixQuote('wrapper: 目标目录不可达: /srv/work/proj')} >&2; exit 97; }`,
+      'exec /home/example/.local/bin/claude '
+    ].join('; ')
+  )
+  const sshClaudeWithArgs = sshBashLc(
+    [
+      'export PATH="/home/example/.local/bin:$PATH"',
+      `cd ${posixQuote('/srv/work/中文 目录')} || exit 97`,
+      `exec /home/example/.local/bin/claude ${posixQuote('--prompt')} ${posixQuote('请检查 it\'s "nested"; echo codex 与 grok')} "嵌套 \\"引号\\"; exit"`
+    ].join('; ')
+  )
+  const sshBashCodex =
+    '"C:\\WINDOWS\\System32\\OpenSSH\\ssh.exe" -t dev-box -- bash -lc "export PATH=/usr/local/bin:$PATH; cd /srv/work; exec /usr/local/bin/codex resume --last"'
+  const sshBashGrok = sshBashLc('cd /srv/work && exec /home/example/.grok/bin/grok --continue')
+  const sshBashKimi = sshBashLc('export TERM=xterm-256color; exec env -u HTTP_PROXY /home/example/.local/bin/kimi -c', 'zsh')
+  const sshDirectCases = [
+    'ssh.exe -t dev-box /home/example/.local/bin/claude --resume 123',
+    'ssh.exe -t dev-box -- /usr/local/bin/claude-code --prompt "你好; echo codex"',
+    'ssh.exe -t dev-box codex resume --last',
+    'ssh.exe -t dev-box /home/example/.grok/bin/grok --continue',
+    'ssh.exe -t dev-box kimi -c',
+    'ssh.exe -t dev-box npx @anthropic-ai/claude-code',
+    'ssh.exe -t dev-box node /opt/node_modules/@openai/codex/cli.js',
+    'ssh.exe -t dev-box "bash -lc \'export FOO=1; exec ${HOME}/.local/bin/claude\'"',
+    sshBashLc('exec -la name claude')
+  ]
+
+  for (const cmd of [sshBashClaude, sshClaudeWithArgs, sshBashCodex, sshBashGrok, sshBashKimi, ...sshDirectCases]) {
+    const rows = fixture([
+      { pid: 10, ppid: 1, exe: 'pwsh.exe' },
+      { pid: 20, ppid: 10, exe: 'ssh.exe' }
+    ], { 20: cmd })
+    assert.equal(hasActiveActivityTool(10, rows), true, `expected active for: ${cmd}`)
+    // SSH remote CLIs must NOT be treated as local CLIs, paste targets, or persisted sessions.
+    assert.equal(identifyToolFromCommandLine(cmd), null, `must not identify local tool for: ${cmd}`)
+    assert.equal(detectActiveToolMatch(10, rows), null, `must not alter foreground/paste match for: ${cmd}`)
+    assert.equal(detectActiveSessionToolMatch(10, rows), null, `must not alter session persist for: ${cmd}`)
+  }
+
+  // Outer cmd/pwsh/wsl wrappers are not recursively matched as SSH activity (they can linger after ssh exits).
+  const wrappedCmdRows = fixture([
+    { pid: 10, ppid: 1, exe: 'pwsh.exe' },
+    { pid: 21, ppid: 10, exe: 'cmd.exe' }
+  ], { 21: 'cmd.exe /c ssh.exe -t dev-box claude' })
+  assert.equal(hasActiveActivityTool(10, wrappedCmdRows), false)
+
+  const falsePositives = [
+    // Plain interactive SSH, tool-named hosts/users/keys/jump hosts, and non-exec SSH modes.
+    'ssh.exe dev-box',
+    'ssh.exe -t claude',
+    'ssh.exe claude@codex',
+    'ssh.exe -l claude dev-box',
+    'ssh.exe -lclaude dev-box',
+    'ssh.exe -tl claude dev-box',
+    'ssh.exe -i C:\\keys\\claude dev-box',
+    'ssh.exe -J grok dev-box',
+    'ssh.exe -o ProxyCommand="ssh -W %h:%p kimi" dev-box',
+    'ssh.exe -f -N -R 127.0.0.1:43120:127.0.0.1:43120 dev-box',
+    'ssh.exe -NfL 8080:127.0.0.1:80 claude',
+    'ssh.exe -N dev-box claude',
+    'ssh.exe -O check dev-box',
+    'ssh.exe -W 127.0.0.1:22 dev-box',
+    'ssh.exe -s dev-box claude',
+    'ssh.exe -V',
+    // Unsplit remote commands and paths passed as arguments (must parse command position first).
+    'ssh dev-box "cat /bin/claude"',
+    'ssh dev-box bash -lc "\'echo /bin/claude\'"',
+    'ssh.exe dev-box "\'cat /bin/claude\'"',
+    sshBashLc('echo /bin/claude'),
+    sshBashLc('"/bin/cat /bin/claude"'),
+    'ssh.exe dev-box exec "cat /bin/claude"',
+    'ssh.exe dev-box node "app.js /opt/node_modules/@openai/codex/cli.js"',
+    // Echo/printf/script output, prompts, redirections, comments, and non-tool final commands.
+    'ssh.exe dev-box echo claude',
+    'ssh.exe dev-box "echo \'exec claude\'"',
+    sshBashLc('echo "export A=1; exec claude; codex"'),
+    'ssh.exe dev-box -- bash -lc "echo \'你好; exec grok\'"',
+    sshBashLc('printf "%s\\n" "exec /home/example/.local/bin/kimi"'),
+    sshBashLc('echo "$(printf "%s; exec claude" hi)"'),
+    sshBashLc('cat <<EOF\nexec claude\nEOF'),
+    sshBashLc('command -v claude'),
+    sshBashLc('if claude --version >/dev/null 2>&1; then echo ok; fi'),
+    sshBashLc('claude --version >/dev/null 2>&1; exec /bin/bash'),
+    sshBashLc('exec -a claude /bin/bash'),
+    sshBashLc('exec -la claude /bin/bash'),
+    sshBashLc('env -u claude /bin/bash'),
+    sshBashLc('env -iu claude /bin/bash'),
+    sshBashLc('env -iC claude /bin/bash'),
+    sshBashLc('exec echo -- claude'),
+    sshBashLc('git diff -- claude'),
+    sshBashLc('echo hi > claude'),
+    sshBashLc('# exec claude'),
+    sshBashLc('systemctl --user status example-daemon.service'),
+    'ssh.exe dev-box -- bash -lc "echo hi" claude'
+  ]
+
+  for (const cmd of falsePositives) {
+    const rows = fixture([
+      { pid: 10, ppid: 1, exe: 'pwsh.exe' },
+      { pid: 30, ppid: 10, exe: 'ssh.exe' }
+    ], { 30: cmd })
+    assert.equal(hasActiveActivityTool(10, rows), false, `false positive for: ${cmd}`)
+  }
+})

@@ -4,6 +4,7 @@ import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { getProcessCommandLine, getProcessStartedMs } from "../processCwd";
 import {
   AI_CLI_TOOLS,
+  identifySshActivityToolFromCommandLine,
   identifyToolFromCommandLine,
   isAntigravityCommandLine,
   type AiCliTool,
@@ -372,7 +373,7 @@ export function detectActiveSessionToolMatch(
   };
 }
 
-/** True when a shell has any known AI CLI (including Antigravity `agy`) running below it. */
+/** True when a shell has any known AI CLI (local, Antigravity `agy`, or SSH remote AI CLI) running below it. */
 export function hasActiveActivityTool(
   shellPid: number | null,
   rows = snapshotProcesses(),
@@ -387,7 +388,11 @@ export function hasActiveActivityTool(
   for (const candidate of descendants(rows, shellPid!)) {
     const commandLine = getProcessCommandLine(candidate.pid);
     if (!commandLine) continue;
-    if (identifyToolFromCommandLine(commandLine) !== null || isAntigravityCommandLine(commandLine)) {
+    if (
+      identifyToolFromCommandLine(commandLine) !== null ||
+      identifySshActivityToolFromCommandLine(commandLine) !== null ||
+      isAntigravityCommandLine(commandLine)
+    ) {
       return true;
     }
   }

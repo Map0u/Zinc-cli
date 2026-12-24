@@ -8,6 +8,12 @@ export interface ChangelogEntry {
 /** Local release notes used by About and the update dialog fallback. */
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: '0.8.8',
+    date: '2026-12-24',
+    zh: ['通过 SSH 启动 Claude Code、Codex、Grok 或 Kimi 时，标签页上的“运行中”和“等待你操作”提示不再过几秒就消失。'],
+    en: ['Tabs now keep their working and waiting indicators during long turns when an SSH command launches Claude Code, Codex, Grok or Kimi.']
+  },
+  {
     version: '0.8.7',
     date: '2026-12-02',
     zh: [

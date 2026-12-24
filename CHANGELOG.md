@@ -6,6 +6,12 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-24
+
+### Fixed
+
+- Tabs now keep their working and waiting indicators during long turns when an SSH command launches Claude Code, Codex, Grok or Kimi.
+
 ## [0.8.7] - 2026-12-02
 
 ### Fixed
