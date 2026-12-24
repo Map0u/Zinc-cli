@@ -8,6 +8,18 @@ export interface ChangelogEntry {
 /** Local release notes used by About and the update dialog fallback. */
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: '0.9.1',
+    date: '2026-12-24',
+    zh: [
+      '右键标签可新建下属会话，也可把已有标签交给负责人。折叠后任务继续运行，关闭负责人会保留下属终端。',
+      '保留通过 SSH 启动 Claude 等工具时的转圈和等待提示。修复 Claude 刚转入后台、还在等首次确认时重开可能接错对话的问题。'
+    ],
+    en: [
+      'Right-click a tab to start a child session or attach an existing tab to an owner. Collapsing keeps work running; closing the owner leaves members open.',
+      'Includes the SSH activity fix and reconnects to a live Claude background job even while it waits at the first prompt.'
+    ]
+  },
+  {
     version: '0.8.8',
     date: '2026-12-24',
     zh: ['通过 SSH 启动 Claude Code、Codex、Grok 或 Kimi 时，标签页上的“运行中”和“等待你操作”提示不再过几秒就消失。'],

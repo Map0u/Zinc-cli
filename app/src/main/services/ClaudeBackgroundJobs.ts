@@ -48,24 +48,26 @@ export function parseAgentsJson(stdout: string): ClaudeBackgroundJob[] | null {
   return jobs
 }
 
-export function listLiveClaudeBackgroundJobs(): Promise<ClaudeBackgroundJob[] | null> {
+export function readClaudeAgents(timeout = AGENTS_TIMEOUT_MS): Promise<string | null> {
   return new Promise((resolve) => {
     // Through the shell so npm's claude.cmd shim resolves like it does in a tab.
     execFile(
       'claude agents --json',
-      { shell: true, windowsHide: true, timeout: AGENTS_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
+      { shell: true, windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout) => {
-        if (err) {
-          console.warn('[ClaudeBackgroundJobs] claude agents --json failed', err.message)
-          resolve(null)
-          return
-        }
-        const jobs = parseAgentsJson(stdout)
-        if (jobs === null) console.warn('[ClaudeBackgroundJobs] claude agents --json returned no job list')
-        resolve(jobs)
+        if (err) console.warn('[ClaudeBackgroundJobs] claude agents --json failed', err.message)
+        resolve(err ? null : stdout)
       },
     )
   })
+}
+
+export async function listLiveClaudeBackgroundJobs(): Promise<ClaudeBackgroundJob[] | null> {
+  const stdout = await readClaudeAgents()
+  if (stdout === null) return null
+  const jobs = parseAgentsJson(stdout)
+  if (jobs === null) console.warn('[ClaudeBackgroundJobs] claude agents --json returned no job list')
+  return jobs
 }
 
 function claudeProjectsDir(): string {
@@ -106,7 +108,7 @@ export class ClaudeTranscripts {
     return undefined
   }
 
-  continuedIn(sessionId: string, cwdHint?: string): string | undefined {
+  continuedIn(sessionId: string, cwdHint?: string, liveJobs: readonly ClaudeBackgroundJob[] = []): string | undefined {
     const path = this.find(sessionId, cwdHint)
     if (!path) return undefined
     let tail: string
@@ -116,9 +118,11 @@ export class ClaudeTranscripts {
       return undefined
     }
     const next = continuedInFromTranscriptTail(tail, sessionId)
-    // A handoff record can be written before its fork ever ran; resuming a
-    // conversation that never reached disk would just fail in the tab.
-    return next && this.find(next, cwdHint) ? next : undefined
+    // A live job waiting at its first dialog may not have a transcript yet.
+    // Follow an exact live handoff, but never resume a missing, unstarted fork.
+    if (!next) return undefined
+    if (liveJobs.some(job => job.sessionId.toLowerCase() === next.toLowerCase())) return next
+    return this.find(next, cwdHint) ? next : undefined
   }
 }
 
@@ -147,5 +151,5 @@ export async function prepareClaudeRestoreResolver(): Promise<
   if (jobs === null) return undefined
   const transcripts = new ClaudeTranscripts()
   return (sessionId, cwd) =>
-    resolveClaudeRestoreTarget(sessionId, jobs, (id) => transcripts.continuedIn(id, cwd))
+    resolveClaudeRestoreTarget(sessionId, jobs, (id) => transcripts.continuedIn(id, cwd, jobs))
 }

@@ -30,7 +30,7 @@ export interface ClaudeBinding {
   claude_started_ms?: number
 }
 
-const HOOK_MATCHERS = ['startup', 'resume', 'clear']
+const HOOK_MATCHERS = ['startup', 'resume', 'clear', 'compact']
 
 function hookSettingsJson(reportCommand: string): string {
   return JSON.stringify({
@@ -139,6 +139,21 @@ export class ClaudeSessionBindings {
         `const m=r.stdout.trim().match(/^([0-9]+)\\|([0-9]+)$/)`,
         `return m?{pid:Number(m[1]),startedMs:Number(m[2])}:null`,
         `}`,
+        `if(process.argv[2]==='--family'){`,
+        `  const {ZINC_FAMILY_PIPE:pipe,ZINC_TAB_ID:tab,ZINC_RUN_ID:run,ZINC_FAMILY_KEY:key,CLAUDE_CODE_SESSION_ID:session}=process.env`,
+        `  if(!session||!pipe||!tab||!run){console.error('Zinc: missing '+Object.entries({session,pipe,tab,run}).filter(([,v])=>!v).map(([k])=>k).join(','));process.exit(1)}`,
+        `  const [action,label]=process.argv.slice(3)`,
+        `  const client=require('node:net').connect(pipe,()=>client.write(JSON.stringify({action,label,tab,run,session,key})+'\\n'))`,
+        `  client.setTimeout(7000,()=>client.destroy(Error('timeout')))`,
+        `  client.on('error',()=>{console.error('Zinc: no reply; check existing tabs before retry');process.exitCode=1})`,
+        `  let reply=''`,
+        `  client.setEncoding('utf8');client.on('data',buf=>{reply+=buf})`,
+        `  client.on('end',()=>{`,
+        `    try{const result=JSON.parse(reply);console.log(JSON.stringify(result));if(result.error)process.exitCode=1}`,
+        `    catch{console.error('Zinc: incomplete reply; check existing tabs before retry');process.exitCode=1}`,
+        `  })`,
+        `  return`,
+        `}`,
         `let d=''`,
         `process.stdin.on('data',c=>{if(d.length<65536)d+=c})`,
         `process.stdin.on('end',()=>{try{`,
@@ -148,6 +163,13 @@ export class ClaudeSessionBindings {
         `const p=${JSON.stringify(this.bindingsPath)}`,
         `const line=JSON.stringify({session_id:event.session_id,cwd:event.cwd,source:event.source,claude_pid:identity.pid,claude_started_ms:identity.startedMs,zinc_tab_id:process.env.ZINC_TAB_ID,zinc_run_id:process.env.ZINC_RUN_ID})+'\\n'`,
         `fs.appendFileSync(p,line)`,
+        `if(process.env.ZINC_FAMILY_PIPE && process.env.ZINC_FAMILY_CLI){`,
+        `const client=require('node:net').connect(process.env.ZINC_FAMILY_PIPE,()=>client.write(JSON.stringify({action:'bind',tab:process.env.ZINC_TAB_ID,run:process.env.ZINC_RUN_ID,key:process.env.ZINC_FAMILY_KEY,session:event.session_id})+'\\n'))`,
+        `client.setTimeout(1600,()=>client.destroy());client.on('error',()=>{});client.resume()`,
+        `const additionalContext='Zinc: For long-lived teams use Bash: "$ZINC_FAMILY_CLI" create "Short name" or "$ZINC_FAMILY_CLI" list. Match peer (not tab label) to one current ListAgents row before SendMessage. If missing or ambiguous, do not guess. Confirm receipt; never replay uncertain work. Direct user corrections override older assignments; tell the owner before continuing.'`,
+        `console.log(JSON.stringify({hookSpecificOutput:{hookEventName:'SessionStart',additionalContext}}))`,
+        `}`,
+
         `}catch(error){console.error('[Zinc] Claude session binding reporter failed:',error)}})`,
         `process.stdin.resume()`,
       ].join('\n')
@@ -162,6 +184,10 @@ export class ClaudeSessionBindings {
         `"${this.electronExe}" "${this.reportScriptPath}"`,
       ].join('\r\n')
       writeFileSync(this.reportCmdPath, `${cmd}\r\n`, 'utf8')
+      const cli = join(dirname(this.settingsPath), 'family.sh')
+      const literal = (v: string) => "'" + v.replace(/\\/g, '/').replace(/'/g, "'\\''") + "'"
+      writeFileSync(cli, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec ${literal(this.electronExe)} ${literal(this.reportScriptPath)} --family "$@"\n`, 'utf8')
+      process.env.ZINC_FAMILY_CLI = cli.replace(/\\/g, '/')
       writeFileSync(this.settingsPath, hookSettingsJson(quoteArg(this.reportCmdPath)), 'utf8')
       this.settingsMaterialized = true
       return true

@@ -29,6 +29,8 @@ export interface RailTabBase {
   groupId?: string
   /** The user placed this tab; auto-grouping never moves it. */
   manual?: boolean
+  ownerId?: string
+  childrenCollapsed?: boolean
 }
 
 export interface TabGroup {
@@ -74,6 +76,41 @@ export type MoveTarget =
 // ---------------------------------------------------------------------------
 // normalizer
 
+/** Ownership is explicit. A folder, title, shell cwd or neighbouring tab never grants it. */
+export function organizeFamilies<T extends RailTabBase>(tabs: T[]): T[] {
+  if (!tabs.some(t => t.ownerId || t.childrenCollapsed)) return tabs
+  const byId = new Map(tabs.map(t => [t.id, t]))
+  const families = new Map<string, T[]>()
+  for (const tab of tabs) {
+    const owner = tab.ownerId && byId.get(tab.ownerId)
+    if (!owner || owner.ownerId || owner === tab) continue
+    const children = families.get(owner.id) ?? []
+    children.push(tab.groupId === owner.groupId && !tab.childrenCollapsed ? tab :
+      { ...tab, groupId: owner.groupId, childrenCollapsed: undefined })
+    families.set(owner.id, children)
+  }
+  const ordered: T[] = []
+  for (const tab of tabs) {
+    if (tab.ownerId && families.has(tab.ownerId)) continue
+    const children = families.get(tab.id)
+    ordered.push(tab.ownerId || (!children && tab.childrenCollapsed)
+      ? { ...tab, ownerId: undefined, childrenCollapsed: undefined } : tab)
+    if (children) ordered.push(...children)
+  }
+  return ordered.every((t, i) => tabs[i] === t) ? tabs : ordered
+}
+
+/** Explicit attach/detach only; reject cycles and grandchildren. */
+export function changeOwner<T extends RailTabBase>(tabs: T[], child: string, ownerId?: string): T[] {
+  const owner = tabs.find(t => t.id === ownerId)
+  const source = tabs.find(t => t.id === child)
+  if (!source || source.ownerId === ownerId || tabs.some(t => t.ownerId === child)) return tabs
+  if (ownerId && (!owner || owner === source || owner.ownerId || source.ownerId)) return tabs
+  return organizeFamilies(tabs.map(t => t === source ? { ...t, ownerId, manual: true } :
+    t === owner ? { ...t, childrenCollapsed: undefined } : t))
+}
+
+
 function cleanGroup(group: TabGroup): TabGroup {
   const name = typeof group.name === 'string' && group.name.trim() !== '' ? group.name : undefined
   const title = typeof group.title === 'string' && group.title.trim() !== '' ? group.title : undefined
@@ -113,6 +150,7 @@ function withoutManualFlag<T extends RailTabBase>(tab: T): T {
  * stragglers into their group, or renamed.
  */
 export function normalizeRail<T extends RailTabBase>(tabs: T[], groups: TabGroup[]): RailState<T> {
+  tabs = organizeFamilies(tabs)
   // Groups: drop malformed entries and repeated ids (first wins), sanitise the fields.
   const known = new Map<string, TabGroup>()
   for (const group of groups) {
@@ -208,19 +246,21 @@ export function buildRailItems<T extends RailTabBase>(tabs: readonly T[], groups
 /** The ids of the tabs that are on screen: everything outside a collapsed group. */
 export function visibleTabIds(tabs: readonly RailTabBase[], groups: readonly TabGroup[]): string[] {
   const collapsed = new Set(groups.filter((group) => group.collapsed).map((group) => group.id))
-  return tabs.filter((tab) => tab.groupId === undefined || !collapsed.has(tab.groupId)).map((tab) => tab.id)
+  const hidden = new Set(tabs.filter(t => t.childrenCollapsed).map(t => t.id))
+  return tabs.filter(t => (!t.ownerId || !hidden.has(t.ownerId)) && (!t.groupId || !collapsed.has(t.groupId))).map(t => t.id)
 }
 
 /** What arrow-key navigation visits, top to bottom: tabs and group headers, minus members of collapsed groups. */
 export function visibleEntries(items: readonly RailItem[]): RailEntry[] {
   const entries: RailEntry[] = []
+  const hidden = new Set(items.flatMap(i => i.kind === 'tab' ? [i.tab] : i.tabs).filter(t => t.childrenCollapsed).map(t => t.id))
   for (const item of items) {
     if (item.kind === 'tab') {
-      entries.push({ kind: 'tab', id: item.tab.id })
+      if (!item.tab.ownerId || !hidden.has(item.tab.ownerId)) entries.push({ kind: 'tab', id: item.tab.id })
       continue
     }
     entries.push({ kind: 'group', id: item.group.id })
-    if (!item.group.collapsed) for (const tab of item.tabs) entries.push({ kind: 'tab', id: tab.id })
+    if (!item.group.collapsed) for (const tab of item.tabs) if (!tab.ownerId || !hidden.has(tab.ownerId)) entries.push({ kind: 'tab', id: tab.id })
   }
   return entries
 }
@@ -259,7 +299,8 @@ export function neighborAfterClose(
   if (activeId !== closedId) return activeId
   const collapsed = new Set(groups.filter((group) => group.collapsed).map((group) => group.id))
   // The closing tab itself may sit in a collapsed group (collapsed around the active tab): it still marks the spot.
-  const visible = tabs.filter((tab) => tab.id === closedId || tab.groupId === undefined || !collapsed.has(tab.groupId))
+  const hidden = new Set(tabs.filter(t => t.childrenCollapsed).map(t => t.id))
+  const visible = tabs.filter(t => t.id === closedId || ((!t.ownerId || !hidden.has(t.ownerId)) && (!t.groupId || !collapsed.has(t.groupId))))
   const index = visible.findIndex((tab) => tab.id === closedId)
   if (index < 0) return activeId
   const remaining = visible.filter((tab) => tab.id !== closedId)
@@ -492,7 +533,9 @@ export function toggleCollapsed<T extends RailTabBase>(
 
 /** Expands the group holding `id` if it is collapsed: switching to a tab must never leave it hidden. */
 export function revealTab<T extends RailTabBase>(tabs: T[], groups: TabGroup[], id: string): RailState<T> {
-  const groupId = tabs.find((tab) => tab.id === id)?.groupId
+  const active = tabs.find(tab => tab.id === id)
+  if (active?.ownerId) tabs = tabs.map(t => t.id === active.ownerId && t.childrenCollapsed ? { ...t, childrenCollapsed: false } : t)
+  const groupId = active?.groupId
   if (groupId === undefined) return normalizeRail(tabs, groups)
   return toggleCollapsed(tabs, groups, groupId, false)
 }
@@ -509,6 +552,12 @@ export function moveTabStep<T extends RailTabBase>(
   id: string,
   direction: -1 | 1
 ): RailState<T> {
+  if (tabs.some(t => t.ownerId)) {
+    const roots = tabs.filter(t => !t.ownerId)
+    if (!roots.some(t => t.id === id)) return {tabs, groups}
+    const moved = moveTabStep(roots, groups, id, direction)
+    return normalizeRail([...moved.tabs, ...tabs.filter(t => t.ownerId)], moved.groups)
+  }
   const state = normalizeRail(tabs, groups)
   const items = buildRailItems(state.tabs, state.groups)
   const itemIndex = items.findIndex((item) => (item.kind === 'tab' ? item.tab.id === id : item.tabs.some((tab) => tab.id === id)))
@@ -635,7 +684,7 @@ export function autoGroupRail<T extends RailTabBase>(
   const buckets = new Map<string, { members: T[]; name: string | null }>()
   const leaving: T[] = []
   for (const tab of tabs) {
-    if (tab.manual) continue
+    if (tab.manual || tab.ownerId) continue
     const own = tab.groupId === undefined ? undefined : byId.get(tab.groupId)
     if (own && !own.auto) continue
     const context = contexts.get(tab.id)

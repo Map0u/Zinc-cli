@@ -35,6 +35,7 @@ import { moveItem } from './tabs/tabDragOrder'
 import {
   autoGroupRail,
   canGroupTabAutomatically,
+  changeOwner,
   createGroup,
   groupOnto,
   groupTabByProject,
@@ -99,6 +100,10 @@ interface Tab {
   groupId?: string
   /** The user placed this tab, so automatic grouping leaves it alone. */
   manual?: boolean
+  familyMismatch?: boolean
+  requestTicket?: string
+  ownerId?: string
+  childrenCollapsed?: boolean
 }
 
 /** A tab's menu, or a group header's. */
@@ -113,6 +118,10 @@ interface TabContextMenuState {
 type AppView = 'terminal' | 'settings'
 
 interface AddTabOptions {
+  ownerId?: string
+  keepFocus?: boolean
+  requestTicket?: string
+  expiresAt?: number
   spawnCwd?: string
   startupCommand?: string
   initialTitle?: string
@@ -285,6 +294,9 @@ export default function App() {
         shellId: t.shellId,
         customTitle: t.customTitle,
         ...(t.groupId ? { groupId: t.groupId } : {}),
+        ...(t.requestTicket ? { requestTicket: t.requestTicket } : {}),
+        ...(t.ownerId ? { ownerIndex: tabsList.findIndex(owner => owner.id === t.ownerId) } : {}),
+        ...(t.childrenCollapsed ? { childrenCollapsed: true } : {}),
         ...(t.manual ? { manual: true } : {})
       })),
       activeIndex: idx,
@@ -318,14 +330,19 @@ export default function App() {
     const selectedProfile = profileForId(options.shellId ?? configuredShellId) ?? (options.shellId ? undefined : shellProfiles[0])
     setRail((prev) => {
       if (prev.tabs.some((t) => t.id === id)) return prev
+      if (options.requestTicket && (Date.now() >= (options.expiresAt ?? 0) || prev.tabs.some(t =>
+        t.ownerId === options.ownerId && t.customTitle?.toLowerCase() === options.customTitle?.toLowerCase()))) return prev
       const tab: Tab = {
         id,
+        requestTicket: options.requestTicket,
+        ...(options.ownerId ? { ownerId: options.ownerId, manual: true } : {}),
         customTitle: options.customTitle,
         spawnCwd: options.spawnCwd,
         startupCommand: options.startupCommand,
         shellId: options.shellId ?? selectedProfile?.id ?? configuredShellId,
         shellLabel: options.shellLabel ?? selectedProfile?.label
       }
+      if (options.ownerId && !prev.tabs.some(t => t.id === options.ownerId && !t.ownerId)) return prev
       const at = options.insertAfterId ? prev.tabs.findIndex((t) => t.id === options.insertAfterId) : -1
       if (at < 0) return { tabs: [...prev.tabs, tab], groups: prev.groups }
       // Right after the source, in the source's group.
@@ -334,7 +351,42 @@ export default function App() {
       return { tabs: [...prev.tabs.slice(0, at + 1), inserted, ...prev.tabs.slice(at + 1)], groups: prev.groups }
     })
     if (options.initialTitle) tabTitleStore.set(id, options.initialTitle)
-    setActiveId(id)
+    if (!options.keepFocus) setActiveId(id)
+  }
+
+  async function createChild(ownerId: string, label?: string, ticket?: string, expiresAt?: number): Promise<void> {
+    const reject = () => {
+      if (ticket) window.zinc.session.rejectChild(ticket)
+      else { setTerminalNotice('startFailed'); window.setTimeout(() => setTerminalNotice(null), 2500) }
+    }
+    const cwd = await window.zinc.pty.getCwd(ownerId).catch(() => null)
+    if (ticket && Date.now() >= (expiresAt ?? 0)) return reject()
+    const source = tabsRef.current.find(t => t.id === ownerId && !t.ownerId)
+    if (!cwd || source?.familyMismatch || closingTabIdsRef.current.has(ownerId) || !source || source.shellId?.startsWith('wsl:')) return reject()
+    if (tabsRef.current.length >= 256) return reject()
+    if (label && !/^[\p{L}\p{M}\p{N} _.-]{1,60}$/u.test(label)) return reject()
+    const profile = shellProfiles.find(p => p.id === source.shellId && ['pwsh', 'windows-powershell'].includes(p.id)) ??
+      shellProfiles.find(p => p.id === 'pwsh') ?? shellProfiles.find(p => p.id === 'windows-powershell')
+    // No task text ever enters a shell. Send it via Claude's native peer messaging after identification.
+    if (!profile) return reject()
+    const last = tabsRef.current.filter(t => t.ownerId === ownerId).at(-1)
+    // Keep the rail label clean even when two owners give their workers the same name.
+    const name = `${label ?? 'Zinc'}-${crypto.randomUUID().slice(0, 8)}`
+    addTab({ ownerId, spawnCwd: cwd, insertAfterId: last?.id ?? ownerId, keepFocus: !!ticket,
+      requestTicket: ticket, expiresAt, customTitle: label, shellId: profile?.id,
+      startupCommand: `claude --name "${name}"` })
+  }
+
+  useEffect(() => window.zinc.session.onNewChild((ownerId, label, ticket, expiresAt) => {
+    void createChild(ownerId, label, ticket, expiresAt)
+  }), [shellProfiles, settings])
+
+  useEffect(() => window.zinc.session.onFamilyMismatch((id, stale) => {
+    setTabs(list => list.map(t => t.id === id ? {...t, familyMismatch: stale} : t))
+  }), [])
+
+  function toggleChildren(id: string): void {
+    setTabs(list => list.map(tab => tab.id === id ? { ...tab, childrenCollapsed: !tab.childrenCollapsed } : tab))
   }
 
   /** Recreates every tab from a resolved session-state.json restore plan in one shot, so `ActiveIndex` lands correctly (parity §1.4) instead of drifting to whichever tab `addTab` added last. */
@@ -353,8 +405,9 @@ export default function App() {
         ...(g.key ? { key: g.key } : {})
       }
     })
-    const restored: Tab[] = payload.tabs.map((t) => {
-      const id = `tab-${nextIdRef.current++}`
+    const ids = payload.tabs.map(() => `tab-${nextIdRef.current++}`)
+    const restored: Tab[] = payload.tabs.map((t, i) => {
+      const id = ids[i]
       const groupId = t.groupId === undefined ? undefined : groupIds.get(t.groupId)
       // Sessions written before multi-shell support have no id. Attach the
       // current default now so they receive the normal title and are migrated
@@ -363,6 +416,8 @@ export default function App() {
       return {
         id,
         customTitle: t.customTitle,
+        ...(t.ownerIndex !== undefined ? { ownerId: ids[t.ownerIndex] } : {}),
+        ...(t.childrenCollapsed ? { childrenCollapsed: true } : {}),
         spawnCwd: t.cwd,
         startupCommand: t.startupCommand,
         shellId,
@@ -382,12 +437,14 @@ export default function App() {
 
   /** A drag dropped a tab into a group or at a top-level position. */
   function moveTab(id: string, target: MoveTarget): void {
+    if (tabsRef.current.some(t => t.id === id && t.ownerId)) return
     setRail((prev) => moveTabs(prev.tabs, prev.groups, id, target))
   }
 
   /** A drag dropped a tab on the middle of a loose tab: the two become a new group, whose name field opens. */
   function groupTabOnto(id: string, targetId: string): void {
     const groupId = `grp-${nextGroupIdRef.current++}`
+    if (tabsRef.current.some(t => (t.id === id || t.id === targetId) && t.ownerId)) return
     setRail((prev) => groupOnto(prev.tabs, prev.groups, id, targetId, groupId))
     setRenamingGroupId(groupId)
   }
@@ -399,6 +456,7 @@ export default function App() {
 
   /** Alt+Up / Alt+Down: one visible position for a tab, or for a whole group. */
   function moveStep(id: string, direction: -1 | 1, isGroup: boolean): void {
+    if (!isGroup && tabsRef.current.some(t => t.id === id && t.ownerId)) return
     setRail((prev) =>
       isGroup ? moveGroupStep(prev.tabs, prev.groups, id, direction) : moveTabStep(prev.tabs, prev.groups, id, direction)
     )
@@ -410,6 +468,7 @@ export default function App() {
     // bails out of a no-op state update), so nothing would ever call back
     // into the terminal host to hand focus back to it.
     if (id === activeId) {
+      terminalHostRegistry.focus(id)
       terminalHostRegistry.fitOnShow(id)
       return
     }
@@ -417,6 +476,7 @@ export default function App() {
   }
 
   function closeTab(id: string): void {
+    if (tabsRef.current.some(t => t.ownerId === id) && !window.confirm(t('CloseOwner'))) return
     closingTabIdsRef.current.add(id)
     // Derive next-tabs/active-id/quit decision from the latest previous state
     // in one functional update, not the render-closure `tabs`/`activeId` —
@@ -493,7 +553,7 @@ export default function App() {
       const own = targetTab?.groupId
       const others = groupsRef.current.filter((group) => group.id !== own).length
       const showAutoGroup = canGroupTabAutomatically(targetTab, groupsRef.current, tabContextStore.get(id), autoGroupOn)
-      items = 3 + (own ? 1 : 0) + (showAutoGroup ? 1 : 0) + others
+      items = 5 + (own ? 1 : 0) + (showAutoGroup ? 1 : 0) + others
       extras = 9 + (others > 0 ? 9 + 24 : 0)
     }
     setTabContextMenu({
@@ -678,7 +738,7 @@ export default function App() {
   // resolves and would resend an identical snapshot (and restart main's save debounce).
   // Group membership, names and collapsed state are part of what the snapshot carries.
   const snapshotKey =
-    tabs.map((t) => `${t.id}:${t.shellId}:${t.customTitle ?? ''}:${t.groupId ?? ''}:${t.manual ? 1 : 0}`).join('|') +
+    tabs.map((t) => `${t.id}:${t.shellId}:${t.customTitle ?? ''}:${t.groupId ?? ''}:${t.manual ? 1 : 0}:${t.ownerId ?? ""}:${t.childrenCollapsed ? 1 : 0}`).join('|') +
     JSON.stringify(groups)
   useEffect(() => {
     if (!sessionReady) return
@@ -968,6 +1028,7 @@ export default function App() {
   // The rail is memoized, so it gets callbacks whose identity never changes;
   // each forwards to this render's closure over tabs / activeId / settings.
   const railActions = {
+    onToggleChildren: toggleChildren,
     onSwitch: switchTab,
     onClose: closeTab,
     onClone: (id: string) => void cloneTab(id),
@@ -988,6 +1049,7 @@ export default function App() {
   railActionsRef.current = railActions
   const railHandlers = useMemo<typeof railActions>(
     () => ({
+      onToggleChildren: (id) => railActionsRef.current.onToggleChildren(id),
       onSwitch: (id) => railActionsRef.current.onSwitch(id),
       onClose: (id) => railActionsRef.current.onClose(id),
       onClone: (id) => railActionsRef.current.onClone(id),
@@ -1328,6 +1390,31 @@ export default function App() {
               >
                 {t('DuplicateTab')}
               </MenuItem>
+              {menuTab && (menuTab.ownerId ? (
+                <MenuItem onClick={() => { closeTabContextMenu(true); setTabs(list => changeOwner(list, menuTab.id)) }}>
+                  {t('DetachOwner')}
+                </MenuItem>
+              ) : <>
+                <MenuItem onClick={() => { closeTabContextMenu(false); void createChild(menuTab.id) }}>
+                  {t('CreateChild')}
+                </MenuItem>
+                {!tabs.some(tab => tab.ownerId === menuTab.id) && tabs.some(tab => tab.id !== menuTab.id && !tab.ownerId) && (
+                  <select aria-label={t('AssignOwner')} className="mx-2 h-8 max-w-[90%] text-fg-primary bg-popup-bg" value=""
+                    onChange={e => {
+                      const target = e.target.value
+                      if (!target) return
+                      closeTabContextMenu(false)
+                      setTabs(list => changeOwner(list, menuTab.id, target))
+                      switchTab(target)
+                    }}>
+                    <option value="" disabled>{t('AssignOwner')}</option>
+                    {tabs.map((tab, idx) => tab.id !== menuTab.id && !tab.ownerId && (
+                      <option key={tab.id} value={tab.id}>{idx + 1} · {tab.customTitle || tabTitleStore.get(tab.id) || tab.shellLabel}</option>
+                    ))}
+                  </select>
+                )}
+              </>)}
+              {!menuTab?.ownerId && <>
               <div role="separator" className="my-1 h-px bg-popup-border" />
               <MenuItem
                 onClick={() => {
@@ -1380,6 +1467,7 @@ export default function App() {
                     ))}
                 </>
               )}
+              </>}
             </>
           ) : (
             <>

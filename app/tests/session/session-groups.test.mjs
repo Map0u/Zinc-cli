@@ -5,6 +5,8 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
+import { connect } from 'node:net'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -24,6 +26,78 @@ function bundle(entry, name) {
 const { SessionStateService } = await import(
   bundle(join(root, 'src/main/services/SessionStateService.ts'), 'SessionStateService.mjs')
 )
+const { peerLookup, startFamilyBridge } = await import(bundle(join(root, 'src/main/services/FamilyBridge.ts'), 'FamilyBridge.mjs'))
+
+test('disconnect while opening a member: check pending and confirmed tabs before retrying', {
+  skip: process.platform !== 'win32', timeout: 8000
+}, async t => {
+  const tabs = [{ id: 'owner' }]
+  let attempts = 0
+  const entered = Promise.withResolvers()
+  const acknowledged = Promise.withResolvers()
+  const oldPipe = process.env.ZINC_FAMILY_PIPE
+  const bridge = startFamilyBridge({
+    authentic: (tab, key) => tab === 'owner' && key === 'local-fixture',
+    snapshot: () => ({ tabs, activeIndex: 0 }),
+    live: () => () => ({ run: 'current', conversation: 'conversation', pid: 42 }),
+    create: async (parent, label, ticket, identity) => {
+      assert.equal(identity.conversation, 'conversation')
+      assert.equal(identity.run, 'current')
+      attempts++
+      entered.resolve()
+      await acknowledged.promise
+      tabs.push({ id: 'child', ownerIndex: 0, customTitle: label })
+      return true
+    }
+  })
+  t.after(() => {
+    acknowledged.resolve()
+    bridge.close()
+    if (oldPipe === undefined) delete process.env.ZINC_FAMILY_PIPE
+    else process.env.ZINC_FAMILY_PIPE = oldPipe
+  })
+  await once(bridge, 'listening')
+  const send = (overrides = {}) => {
+    const socket = connect(process.env.ZINC_FAMILY_PIPE)
+    socket.write(JSON.stringify({ tab: 'owner', run: 'current', session: 'conversation',
+      key: 'local-fixture', action: 'create', label: 'Research', ...overrides }) + '\n')
+    return socket
+  }
+  const request = async overrides => {
+    let text = ''
+    for await (const chunk of send(overrides)) text += chunk
+    return JSON.parse(text)
+  }
+  assert.equal((await request({ run: 'expired' })).error, 'stale session')
+  assert.equal((await request({ session: 'other' })).error, 'stale session')
+  assert.equal((await request({ key: 'other' })).error, 'unavailable')
+  const first = send()
+  await entered.promise
+  first.destroy()
+  assert.match((await request({ label: 'research' })).status, /^pending/)
+  acknowledged.resolve()
+  assert.match((await request({ label: 'RESEARCH' })).status, /^already present/)
+  assert.equal(attempts, 1)
+  assert.equal(tabs.length, 2)
+})
+
+test('message routing uses the live Claude name, never a tab title or an ambiguous peer', () => {
+  const worker = { pid: 42, name: 'Research', sessionId: 'worker', status: 'waiting' }
+  const target = { conversation: 'worker', pid: 42, run: 'active' }
+  const lookup = peerLookup(JSON.stringify([worker]))
+  assert.deepEqual(lookup(target), { peer: 'Research', status: 'waiting' })
+  assert.equal(lookup({ ...target, pid: 52 }).peer, null)
+  assert.equal(lookup({ ...target, conversation: 'another' }).peer, null)
+  assert.equal(peerLookup(null)(target).reason, 'roster unavailable')
+  assert.equal(peerLookup('invalid')(target).peer, null)
+  const attached = peerLookup(JSON.stringify([{ ...worker, kind: 'background', id: 'feed0012', pid: 52 }]))
+  assert.equal(attached({ ...target, jobId: 'feed0012' }).peer, 'Research')
+  assert.equal(attached({ ...target, jobId: 'feed0013' }).peer, null)
+  assert.equal(attached({ ...target, jobId: 'feed0012', conversation: 'other' }).peer, null)
+  const duplicate = { pid: 73, sessionId: 'unrelated', name: 'research' }
+  assert.equal(peerLookup(JSON.stringify([worker, duplicate]))(target).peer, null)
+})
+
 const state = await import(bundle(join(root, 'src/shared/sessionState.ts'), 'sessionState.mjs'))
 const { SessionTool, isValidRendererSnapshot, MAX_GROUP_NAME_LENGTH, MAX_SESSION_GROUPS, MAX_GROUP_KEY_LENGTH } = state
 
@@ -395,4 +469,45 @@ test('the release before tab groups reads a grouped session file and restores ev
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+const family = await import(bundle(join(root, 'src/renderer/src/tabs/tabGroups.ts'), 'families.mjs'))
+test('families are independent of cwd and titles, cannot nest, and are keyboard-visible only when unfolded', () => {
+  const start = ['p','q','a','b','c'].map(id => ({id, customTitle:'same'}))
+  const assign = family.changeOwner
+  const linked = assign(assign(assign(start,'a','p'),'b','p'),'c','q')
+  assert.deepEqual(linked.map(t => t.id), ['p','a','b','q','c'])
+  assert.equal(assign(linked,'p','c'), linked)
+  assert.equal(assign(linked,'b','q'), linked)
+  const folded = linked.map(t => t.id === 'p' ? {...t, childrenCollapsed:true} : t)
+  assert.deepEqual(family.visibleTabIds(folded, []), ['p','q','c'])
+  assert.deepEqual(family.visibleEntries(family.buildRailItems(folded,[])).map(t=>t.id), ['p','q','c'])
+  assert.equal(family.revealTab(folded, [], 'a').tabs[0].childrenCollapsed,false)
+  const detached = assign(folded,'a')
+  assert.equal(detached.find(t => t.id === 'a').ownerId, undefined)
+  assert.equal(family.organizeFamilies(detached.filter(t => t.id !== 'p')).find(t => t.id === 'b').ownerId, undefined)
+})
+test('restore does not transfer a family to an unrelated resumed conversation', () => {
+  const {dir,filePath}=tempSessionFile()
+  try {
+    const original='11111111-1111-4111-8111-111111111111'
+    const replacement='22222222-2222-4222-8222-222222222222'
+    const base={WorkingDirectory:dir, Tool:SessionTool.Claude}
+    writeFileSync(filePath, JSON.stringify({Tabs:[{...base,ChildrenCollapsed:true},{...base,OwnerIndex:0,SessionId:replacement,FamilySession:original}],ActiveIndex:0}))
+    const svc=new SessionStateService(filePath)
+    const restored=svc.loadRestorePayload(true,true)
+    assert.equal(restored.tabs[0].startupCommand,undefined)
+    assert.equal(restored.tabs[0].childrenCollapsed,true)
+    assert.equal(restored.tabs[1].ownerIndex,0)
+    const changes = []
+    svc.onFamilyMismatch = (id, stale) => changes.push([id, stale])
+    svc.bindRestoredTabs([{id:'new-owner'},{id:'new-tab'}])
+    assert.deepEqual(changes, [['new-tab', true]])
+    assert.equal(svc.acceptFamilyIdentity('new-tab',replacement),false)
+    assert.equal(svc.acceptFamilyIdentity('new-tab',original),true)
+    assert.deepEqual(changes.at(-1), ['new-tab', false])
+    svc.releaseFamilyIdentity('new-tab')
+    assert.equal(svc.acceptFamilyIdentity('new-tab',replacement),true)
+    assert.equal(isValidRendererSnapshot({tabs:[{id:'a'},{id:'b',ownerIndex:0},{id:'c',ownerIndex:1}],activeIndex:0}),false)
+  } finally { rmSync(dir,{recursive:true,force:true}) }
 })

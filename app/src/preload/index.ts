@@ -117,6 +117,9 @@ export interface ZincApi {
      * renderer at quit time — by then, on an OS window-close (X / Alt+F4),
      * `webContents` is already destroyed and a live round trip is impossible.
      */
+    onFamilyMismatch: (callback: (id: string, stale: boolean) => void) => () => void
+    rejectChild: (ticket: string) => void
+    onNewChild: (callback: (owner: string, label: string, ticket: string, expiresAt: number) => void) => () => void
     pushSnapshot: (snapshot: RendererSessionSnapshot) => void
   }
   shortcuts: {
@@ -236,6 +239,17 @@ const api: ZincApi = {
   },
   session: {
     getRestorePayload: () => ipcRenderer.invoke('session:getRestorePayload'),
+    onFamilyMismatch: callback => {
+      const listener = (_event: Electron.IpcRendererEvent, id: string, stale: boolean) => callback(id, stale)
+      ipcRenderer.on('session:familyMismatch', listener)
+      return () => { ipcRenderer.removeListener('session:familyMismatch', listener) }
+    },
+    rejectChild: ticket => ipcRenderer.send('session:rejectChild', ticket),
+    onNewChild: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, owner: string, label: string, ticket: string, expiresAt: number) => callback(owner, label, ticket, expiresAt)
+      ipcRenderer.on('session:newChild', listener)
+      return () => { ipcRenderer.removeListener('session:newChild', listener) }
+    },
     pushSnapshot: (snapshot) => ipcRenderer.send('session:tabsChanged', snapshot)
   },
   shortcuts: {

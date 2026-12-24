@@ -128,6 +128,27 @@ function readGroups(raw: unknown): RestoreGroup[] {
  */
 export class SessionStateService {
   private readonly lastKnown = new Map<string, LastKnownTab>()
+  private readonly familySessions = new Map<string, string>()
+  private readonly mismatches = new Set<string>()
+  onFamilyMismatch?: (id: string, stale: boolean) => void
+  private mismatch(id: string, stale: boolean): void {
+    if (stale === this.mismatches.has(id)) return
+    if (stale) this.mismatches.add(id)
+    else this.mismatches.delete(id)
+    this.onFamilyMismatch?.(id, stale)
+  }
+  /** A tab may host many conversations. Only its original one belongs to this family. */
+  acceptFamilyIdentity(id: string, sessionId: string): boolean {
+    if (!isSafeSessionId(sessionId)) return false
+    const expected = this.familySessions.get(id)
+    this.mismatch(id, !!expected && expected !== sessionId)
+    if (expected) return expected === sessionId
+    this.familySessions.set(id, sessionId)
+    return true
+  }
+
+  releaseFamilyIdentity(id: string): void { this.familySessions.delete(id); this.mismatch(id, false) }
+
   private pendingRestoreRows: SessionTabState[] | null = null
   private readonly writeQueue: AtomicWriteQueue
 
@@ -174,6 +195,11 @@ export class SessionStateService {
     rows.forEach((row, index) => {
       const id = tabs[index].id
       if (!id || this.lastKnown.has(id)) return
+      if (row.FamilySession) {
+        // Restoring only the shell must not authorize a different conversation.
+        this.familySessions.set(id, row.FamilySession)
+        this.mismatch(id, row.FamilySession !== row.SessionId)
+      }
       this.lastKnown.set(id, {
         cwd: row.WorkingDirectory,
         tool: row.Tool,
@@ -184,6 +210,8 @@ export class SessionStateService {
 
   /** Tab ids may be reused after a renderer reload; never inherit the old generation's identities. */
   resetRendererGeneration(): void {
+    this.familySessions.clear()
+    this.mismatches.clear()
     this.lastKnown.clear()
     this.pendingRestoreRows = null
   }
@@ -191,6 +219,7 @@ export class SessionStateService {
   /** Drop sticky state for tabs that are no longer in the renderer snapshot. */
   pruneLastKnown(liveIds: readonly string[]): void {
     const live = new Set(liveIds)
+    for (const id of this.familySessions.keys()) if (!live.has(id)) this.releaseFamilyIdentity(id)
     for (const id of [...this.lastKnown.keys()]) {
       if (!live.has(id)) this.lastKnown.delete(id)
     }
@@ -352,7 +381,7 @@ export class SessionStateService {
               resumeAi: resumeAiConversations,
               sessionId,
               allowCodexLast: t?.Tool === SessionTool.Codex && index === activeIndex && !hasExactCodexId,
-              allowContinue: continueWinners.has(index),
+              allowContinue: t?.OwnerIndex === undefined && !tabsRaw.some(row => row.OwnerIndex === index) && continueWinners.has(index),
               claudeSettings: t?.Tool === SessionTool.Claude && !shellId?.startsWith('wsl:')
                 ? claudeSettings
                 : undefined,
@@ -372,6 +401,9 @@ export class SessionStateService {
           ...(customTitle ? { customTitle } : {}),
           ...(startupCommand ? { startupCommand } : {}),
           ...(groupId ? { groupId } : {}),
+          ...(typeof t?.OwnerIndex === 'number' && Number.isInteger(t.OwnerIndex) && t.OwnerIndex >= 0 && t.OwnerIndex < index && tabsRaw[t.OwnerIndex]?.OwnerIndex === undefined
+            ? { ownerIndex: t.OwnerIndex } : {}),
+          ...(t?.ChildrenCollapsed === true ? { childrenCollapsed: true } : {}),
           ...(t?.Pinned === true ? { manual: true } : {})
         }
       })
@@ -381,6 +413,9 @@ export class SessionStateService {
       // window would write a real homedir/None row over restored identities.
       this.pendingRestoreRows = tabsRaw.map((t, index) => ({
         WorkingDirectory: cwdFor(t),
+        ...(typeof t?.FamilySession === 'string' && isSafeSessionId(t.FamilySession)
+          ? { FamilySession: t.FamilySession === t.SessionId ? sessionIds.get(index) ?? t.FamilySession : t.FamilySession }
+          : {}),
         Tool: resumeAiConversations && Object.values(SessionTool).includes(t?.Tool as SessionTool)
           ? t.Tool
           : SessionTool.None,
@@ -434,7 +469,7 @@ export class SessionStateService {
    * is not written over a good file. Empty tab lists write only on quit.
    */
   persist(
-    tabsSnapshot: Array<{ id: string; shellId?: string; customTitle?: string; groupId?: string; manual?: boolean }>,
+    tabsSnapshot: Array<{ id: string; shellId?: string; customTitle?: string; groupId?: string; manual?: boolean; ownerIndex?: number; childrenCollapsed?: boolean }>,
     activeIndex: number,
     resolveShellCwd: (id: string) => string | null,
     resolveToolMatch: (id: string) => PersistToolMatch | null,
@@ -449,7 +484,7 @@ export class SessionStateService {
     this.pruneLastKnown(tabsSnapshot.map((tab) => tab.id))
 
     let usedFallbackCount = 0
-    const tabs: SessionTabState[] = tabsSnapshot.map(({ id, shellId, customTitle, groupId, manual }) => {
+    const tabs: SessionTabState[] = tabsSnapshot.map(({ id, shellId, customTitle, groupId, manual, ownerIndex, childrenCollapsed }, index) => {
       let shellCwd: string | null = null
       try {
         shellCwd = resolveShellCwd(id)
@@ -497,7 +532,16 @@ export class SessionStateService {
       if (merged.usedFallbackOnly) usedFallbackCount += 1
       else this.lastKnown.set(id, merged.state)
 
-      return toTabState(shellId, customTitle, merged.state, groupId, manual)
+      const state = toTabState(shellId, customTitle, merged.state, groupId, manual)
+      const inFamily = ownerIndex !== undefined || tabsSnapshot.some(tab => tab.ownerIndex === index)
+      if (inFamily) {
+        if (match?.tool === SessionTool.Claude && match.sessionId) this.acceptFamilyIdentity(id, match.sessionId)
+        const pinned = this.familySessions.get(id)
+        if (pinned) state.FamilySession = pinned
+      } else this.releaseFamilyIdentity(id)
+      if (ownerIndex !== undefined) state.OwnerIndex = ownerIndex
+      if (childrenCollapsed) state.ChildrenCollapsed = true
+      return state
     })
 
     // A single unknown/dead tab's generic homedir + None row is not a valid

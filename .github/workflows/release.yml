@@ -26,12 +26,12 @@ env:
   # The hash is pinned in the workflow on purpose: a release's own SHA256SUMS.txt lives in the same
   # mutable place as the setup it vouches for, so checking one against the other only proves they
   # agree — not that either is still the artifact we reviewed.
-  # Reviewed public v0.8.7 baseline (SHA-256 from GitHub's asset digest,
+  # Reviewed public v0.8.8 baseline (SHA-256 from GitHub's asset digest,
   # independently pinned here so a mutable release asset cannot self-vouch).
-  ZINC_PREVIOUS_RELEASE_TAG: "v0.8.7"
-  ZINC_PREVIOUS_SETUP_NAME: "Zinc-0.8.7-Setup.exe"
-  ZINC_PREVIOUS_VERSION: "0.8.7"
-  ZINC_PREVIOUS_SETUP_SHA256: "1fb09d6f6b13e21a5c818eca6e825df9820e42a3d119ffa161b6072129cd8705"
+  ZINC_PREVIOUS_RELEASE_TAG: "v0.8.8"
+  ZINC_PREVIOUS_SETUP_NAME: "Zinc-0.8.8-Setup.exe"
+  ZINC_PREVIOUS_VERSION: "0.8.8"
+  ZINC_PREVIOUS_SETUP_SHA256: "a4fe77eb1c084f00bc1db613a8555686652cb2b9b3541780963fa8cd47b0a902"
 
 jobs:
   public-tree:

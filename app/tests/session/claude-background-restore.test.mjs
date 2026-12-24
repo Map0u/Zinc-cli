@@ -145,6 +145,10 @@ test('transcripts are found by project dir or scan, and a handoff needs its targ
     writeFileSync(join(dir, `${A}.jsonl`), [line({ type: 'user', sessionId: A }), handoff(A, B)].join('\n'))
     const transcripts = new ClaudeTranscripts(projects)
     assert.equal(transcripts.continuedIn(A, cwd), undefined, 'B never reached disk')
+    const jobs = [{ id: 'abc00123', sessionId: B }]
+    assert.deepEqual(resolveClaudeRestoreTarget(A, jobs, id => transcripts.continuedIn(id, cwd, jobs)),
+      { kind: 'attach', jobId: jobs[0].id, sessionId: B }, 'live handoff awaiting approval has no transcript yet')
+    assert.equal(transcripts.continuedIn(A, cwd, [{ id: 'abc00124', sessionId: C }]), undefined)
 
     const other = join(projects, 'elsewhere')
     mkdirSync(other)

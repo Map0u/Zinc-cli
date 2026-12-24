@@ -41,6 +41,22 @@ without repeating that process-tree scan. The inspection is local and does not
 upload results. Turning off session restore or AI conversation resume reduces
 what is recorded.
 
+## Related terminals
+
+Zinc can save owner relationships, collapse state and linked conversation IDs locally.
+On Windows, the helper is available by default even if session restore is off.
+When Zinc's Claude startup hook runs, including on resume, clear and compaction,
+it appends the conversation ID, working directory, process and terminal identifiers
+to a local binding log under `session-hooks`. Disabling restore does not erase that
+log. The hook can also add brief helper instructions to Claude's model context.
+For local Claude Code sessions, a Windows named pipe lets a helper bind the current
+conversation, list related sessions or request a new member tab. Each terminal and
+its child processes inherit a per-run key. This is not isolation between programs
+running in one terminal. A list request checks the local Claude roster and can
+return related tab labels, conversation IDs, peer names and status. The bridge
+does not send messages, expose transcripts or open a network listener. Claude's
+own messaging and model requests are governed by your Claude configuration.
+
 ## Project folder detection for tab groups
 
 To group tabs by project, Zinc reads the working directory of each tab (the shell

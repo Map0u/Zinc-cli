@@ -14,6 +14,7 @@ import type {
   IpcMainInvokeEvent,
   Input,
 } from "electron";
+import { startFamilyBridge } from "./services/FamilyBridge";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -469,6 +470,36 @@ app.whenReady().then(() => {
   // Chromium's notification silently no-ops instead of showing anything.
   if (process.platform === "win32") app.setAppUserModelId(APP_ID);
   shellDiscoveryService.start();
+  if (process.platform === 'win32') {
+    sessionStateService.onFamilyMismatch = (id, stale) => {
+      if (mainWindow && !mainWindow.webContents.isDestroyed() && !isQuitting)
+        mainWindow.webContents.send('session:familyMismatch', id, stale);
+    };
+    const bridge = startFamilyBridge({
+      save: () => persistSessionState({scanTools: true}),
+      authentic: (id, key) => ptyManager.ownsFamilyKey(id, key),
+      snapshot: () => latestSessionSnapshot,
+      live: liveClaudeSessions,
+      create: async (ownerId, label, ticket, identity) => {
+        if (isQuitting || !sessionSnapshotReady || !mainWindow || mainWindow.webContents.isDestroyed()) return false;
+        const view = mainWindow.webContents;
+        return new Promise<boolean>(resolve => {
+          const ttl = 3500;
+          const expiresAt = Date.now() + ttl;
+          const timeout = setTimeout(() => { childRequests.delete(ticket); resolve(false) }, ttl);
+          childRequests.set(ticket, {ownerId, finish: ok => {
+            clearTimeout(timeout);
+            childRequests.delete(ticket);
+            // Bind the requesting conversation before a deferred disk save or a /clear.
+            resolve(ok && ptyManager.getRunIdInternal(ownerId) === identity.run &&
+              sessionStateService.acceptFamilyIdentity(ownerId, identity.conversation));
+          }});
+          view.send('session:newChild', ownerId, label, ticket, expiresAt);
+        });
+      }
+    });
+    app.once('before-quit', () => bridge.close());
+  }
   mainWindow = createWindow();
   applyUiZoom(mainWindow, settingsService.get().UiZoom);
   app.on("activate", () => {
@@ -872,6 +903,30 @@ function resolveActiveTabId(): string | null {
 // and persisting it would stomp a perfectly good existing session-state.json
 // with an empty one. persistSessionState() below no-ops until this flips.
 let sessionSnapshotReady = false;
+function liveClaudeSessions() {
+  const processes = snapshotProcesses();
+  const bindings = claudeSessionBindings.snapshot();
+  return (id: string) => {
+    const run = ptyManager.getRunIdInternal(id);
+    const match = detectActiveSessionToolMatch(ptyManager.getPidInternal(id), processes, SessionTool.Claude);
+    if (!run || match?.tool !== SessionTool.Claude) return;
+    const jobId = extractClaudeAttachJobId(match.commandLine);
+    const conversation = claudeAttachedSessions.get(jobId ?? '') ??
+      bindings.sessionIdFor(id, run, match.pid, getProcessStartedMs(match.pid));
+    if (!conversation) return;
+    const rows = latestSessionSnapshot.tabs;
+    const index = rows.findIndex(row => row.id === id);
+    if (index < 0) return;
+    if ((rows[index].ownerIndex !== undefined || rows.some(row => row.ownerIndex === index)) &&
+        !sessionStateService.acceptFamilyIdentity(id, conversation)) return;
+    return {run, pid: match.pid, conversation, jobId};
+  };
+}
+
+const childRequests = new Map<string, {ownerId: string; finish(ok: boolean): void}>();
+ipcMain.on('session:rejectChild', (event, ticket: string) => {
+  if (isTrustedIpcSender(event)) childRequests.get(ticket)?.finish(false);
+});
 const SESSION_SAVE_INTERVAL_MS = 20_000;
 const SESSION_SAVE_DEBOUNCE_MS = 1_000;
 let persistDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -912,11 +967,33 @@ ipcMain.on(
     const snapshot = value;
     if (!sessionSnapshotReady) sessionStateService.bindRestoredTabs(snapshot.tabs);
     const previousActiveId = resolveActiveTabId();
+    const owned = (list: RendererSessionSnapshot) => {
+      const ids = new Set<string>();
+      for (const row of list.tabs) if (row.ownerIndex !== undefined) {
+        ids.add(row.id); ids.add(list.tabs[row.ownerIndex].id);
+      }
+      return ids;
+    };
+    const previousFamily = owned(latestSessionSnapshot);
+    const nextFamily = owned(snapshot);
+    for (const id of previousFamily) if (!nextFamily.has(id)) sessionStateService.releaseFamilyIdentity(id);
     latestSessionSnapshot = snapshot;
+    for (const tab of snapshot.tabs) {
+      if (!tab.requestTicket || tab.ownerIndex === undefined) continue;
+      const req = childRequests.get(tab.requestTicket);
+      if (req) req.finish(snapshot.tabs[tab.ownerIndex].id === req.ownerId);
+    }
     const activeId = resolveActiveTabId();
     if (activeId !== previousActiveId) tabContexts.setActiveTab(activeId);
     sessionSnapshotReady = true;
     sessionStateService.pruneLastKnown(snapshot.tabs.map((tab) => tab.id));
+    const joined = [...nextFamily].filter(id => !previousFamily.has(id));
+    if (joined.length) {
+      // Explicit UI attachments also need an identity while a PTY is starting or restore is off.
+      const live = liveClaudeSessions();
+      for (const id of joined) live(id);
+      persistSessionState({scanTools:true});
+    }
     ensurePeriodicSessionPersist();
     scheduleDebouncedSessionPersist();
   },

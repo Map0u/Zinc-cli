@@ -3,10 +3,11 @@ import type { TabActivityState } from '../../../shared/tabActivity'
 import { useI18n, type LocaleKey } from '../i18n/I18nContext'
 import { CloseIcon, DoneIcon, ErrorIcon, WaitingIcon, WorkingIcon } from '../icons'
 import { resolveTabLabel, showsPositionNumber, tabSecondaryText, withOrdinal } from './tabLabel'
-import { markActivitySeen, useTabActivity, useTabContext, useTabTitle } from './tabStores'
+import { markActivitySeen, useGroupStatus, useTabActivity, useTabContext, useTabTitle } from './tabStores'
 
 /** One stable object from TabRail; every handler takes the row's id so nothing is rebuilt per tab. */
 export interface TabRowHandlers {
+  onToggleChildren(id: string): void
   onClick(id: string): void
   onDoubleClick(id: string): void
   onClose(id: string): void
@@ -22,6 +23,12 @@ export interface TabRowHandlers {
 }
 
 export interface TabRowProps {
+  activeChild?: boolean
+  ownerId?: string
+  childCount?: number
+  familyKey?: string
+  familyMismatch?: boolean
+  childrenCollapsed?: boolean
   id: string
   /** Position in the rail: the Ctrl+N hint in the tooltip, and the slot's stand-in when a row has nothing else to show. */
   index: number
@@ -76,12 +83,15 @@ export const TabRow = memo(function TabRow({
   shellLabel,
   groupName,
   ordinal = 1,
+  activeChild, ownerId, childCount, childrenCollapsed, familyKey, familyMismatch,
   handlers
 }: TabRowProps) {
   const { t } = useI18n()
   const title = useTabTitle(id)
   const context = useTabContext(id)
-  const state = useTabActivity(id)?.state ?? 'shell'
+  const own = useTabActivity(id)?.state ?? 'shell'
+  const combined = useGroupStatus(childrenCollapsed && familyKey ? familyKey : '')
+  const state = childrenCollapsed && combined !== 'idle' ? combined : own
   const group = groupName === undefined ? undefined : { name: groupName }
   const resolved = resolveTabLabel(
     {
@@ -96,7 +106,7 @@ export const TabRow = memo(function TabRow({
   )
   const { source } = resolved
   const label = group ? withOrdinal(resolved.label, ordinal) : resolved.label
-  const secondary = tabSecondaryText(
+  const secondary = familyMismatch ? t('FamilyMismatch') : tabSecondaryText(
     {
       label: resolved.label,
       source,
@@ -112,13 +122,13 @@ export const TabRow = memo(function TabRow({
   }
   const stateKey = STATE_LABEL_KEYS[state]
   const stateLabel = stateKey ? t(stateKey) : undefined
-  const tooltip = [label, stateLabel, context?.cwd, index < 9 ? `Ctrl+${index + 1}` : undefined]
+  const tooltip = [label, familyMismatch ? t('FamilyMismatchHelp') : stateLabel, context?.cwd, index < 9 ? `Ctrl+${index + 1}` : undefined]
     .filter(Boolean)
     .join('\n')
 
   // A finished turn stays "done" until the user is looking at the tab.
   useEffect(() => {
-    if (!active || state !== 'done') return
+    if (!active || own !== 'done') return
     const markSeen = (): void => markActivitySeen(id)
     if (document.hasFocus()) {
       markSeen()
@@ -126,24 +136,26 @@ export const TabRow = memo(function TabRow({
     }
     window.addEventListener('focus', markSeen, { once: true })
     return () => window.removeEventListener('focus', markSeen)
-  }, [active, state, id])
+  }, [active, own, id])
 
   return (
     <div
       data-tabid={id}
+      data-owner={ownerId}
+      style={ownerId ? { marginLeft: groupName === undefined ? 44 : 60, cursor: 'pointer' } : undefined}
       role="tab"
-      tabIndex={active ? 0 : -1}
+      tabIndex={active || activeChild ? 0 : -1}
       aria-selected={active}
       draggable={false}
       title={tooltip}
       className={`group relative flex h-10 cursor-grab select-none items-center rounded-control pl-0.5 pr-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
         groupName === undefined ? 'mx-3' : 'ml-7 mr-3'
-      } ${active ? 'bg-row-selected' : 'hover:bg-row-hover'}`}
+      } ${active ? 'bg-row-selected' : activeChild ? 'bg-row-selected/60' : 'hover:bg-row-hover'}`}
       onClick={() => handlers.onClick(id)}
       onDoubleClick={() => handlers.onDoubleClick(id)}
       onContextMenu={(e) => handlers.onContextMenu(e, id)}
       onDragStart={(e) => e.preventDefault()}
-      onPointerDown={(e) => handlers.onPointerDown(e, id)}
+      onPointerDown={(e) => { if (!ownerId) handlers.onPointerDown(e, id) }}
       onPointerMove={handlers.onPointerMove}
       onPointerUp={handlers.onPointerUp}
       onPointerCancel={handlers.onPointerCancel}
@@ -156,6 +168,15 @@ export const TabRow = memo(function TabRow({
         if (e.button === 1) handlers.onClose(id)
       }}
     >
+      {ownerId && <span aria-hidden="true" className="pointer-events-none absolute -left-3 -top-px -bottom-px w-px bg-fg-tertiary opacity-30" />}
+      {childCount ? <button type="button" aria-expanded={!childrenCollapsed}
+        aria-label={`${label} · ${childCount}`} className={`w-4 shrink-0 ${activeChild ? 'text-accent' : 'text-fg-tertiary hover:text-fg-primary'}`}
+        onPointerDown={e => { e.preventDefault(); e.stopPropagation() }} onDoubleClick={e => e.stopPropagation()}
+        onClick={e => { e.stopPropagation(); handlers.onToggleChildren(id) }}>
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" style={{ transform: childrenCollapsed ? undefined : 'rotate(90deg)' }}>
+          <path d="M6 4l4 4-4 4" stroke="currentColor" strokeWidth="1.5" fill="none" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button> : null}
       <span className="flex w-2.5 shrink-0 items-center justify-center">
         {active && <span className="h-4 w-[3px] rounded-full bg-accent" />}
       </span>
@@ -197,6 +218,7 @@ export const TabRow = memo(function TabRow({
           )}
         </span>
       )}
+      {childrenCollapsed && childCount ? <span className="px-1 text-[11px] tabular-nums text-fg-tertiary">{childCount}</span> : null}
       <button
         type="button"
         aria-label={t('CloseTab')}

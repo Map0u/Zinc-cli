@@ -33,6 +33,7 @@ interface Session {
   reportedSession: ReportedSessionIdentity | null;
   /** Unique for this spawn, so stale hook reports from an earlier PTY cannot bind to a reused tab id. */
   runId: string;
+  familyKey: string;
   /** `WebContents.id` of the renderer that owns this session, for lifecycle cleanup. */
   senderId: number;
   /** node-pty's onData/onExit registration handles — disposed in `kill()` so a just-killed session's proc can never fire either callback afterward (e.g. late buffered data racing a closed port). */
@@ -114,6 +115,7 @@ export class PtyManager {
     const cols = normalizeDimension(options.cols, 80);
     const rows = normalizeDimension(options.rows, 24);
     const runId = randomUUID();
+    const familyKey = randomUUID();
     // When CDP/smoke sets ZINC_TEST_*, redirect or disable shell history so
     // automated PowerShell/bash commands never append to the developer's
     // global PSReadLine / bash history files.
@@ -124,6 +126,7 @@ export class PtyManager {
       { tabId: id, runId, claudeSettingsPath: this.claudeSettingsProvider() ?? undefined },
     );
 
+    ptyEnv.ZINC_FAMILY_KEY = familyKey;
     if (!isValidSessionId(id)) throw new Error("Invalid PTY session id");
 
     // A renderer cannot replace another renderer's session merely by reusing
@@ -192,7 +195,7 @@ export class PtyManager {
         resolvedCwd: cwd,
         reportedCwd: null,
         reportedSession: null,
-        runId,
+        runId, familyKey,
         senderId: sender.id,
         disposables: [],
         closed: false,
@@ -455,6 +458,10 @@ export class PtyManager {
 
   getPidInternal(id: string): number | null {
     return this.sessions.get(id)?.proc.pid ?? null;
+  }
+
+  ownsFamilyKey(id: string, key: unknown): boolean {
+    return typeof key === "string" && this.sessions.get(id)?.familyKey === key;
   }
 
   getRunIdInternal(id: string): string | null {

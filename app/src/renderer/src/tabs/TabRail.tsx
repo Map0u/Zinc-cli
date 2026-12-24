@@ -22,6 +22,12 @@ export interface RailTab {
   customTitle?: string
   shellLabel?: string
   groupId?: string
+  ownerId?: string
+  childrenCollapsed?: boolean
+  childCount?: number
+  familyKey?: string
+  familyMismatch?: boolean
+  hiddenByOwner?: boolean
 }
 
 /** Callbacks must be stable (App routes them through a ref) or the memo below buys nothing. */
@@ -31,6 +37,7 @@ export interface TabRailProps {
   activeId: string | null
   renamingId: string | null
   renamingGroupId: string | null
+  onToggleChildren(id: string): void
   onSwitch(id: string): void
   onClose(id: string): void
   onClone(id: string): void
@@ -121,11 +128,17 @@ const GroupSection = memo(function GroupSection({
       <div className="tab-rail-group-body" data-collapsed={group.collapsed ? 'true' : 'false'}>
         <div className="tab-rail-group-inner" aria-hidden={group.collapsed || undefined}>
           <div className="tab-rail-group-list relative flex flex-col gap-0.5 pt-0.5">
-            {members.map((tab, offset) => (
+            {members.map((tab, offset) => tab.hiddenByOwner ? null : (
               <TabRow
                 key={tab.id}
                 id={tab.id}
+                familyMismatch={tab.familyMismatch}
+                familyKey={tab.familyKey}
+                ownerId={tab.ownerId}
+                childCount={tab.childCount}
+                childrenCollapsed={tab.childrenCollapsed}
                 index={firstIndex + offset}
+                activeChild={!!tab.childrenCollapsed && members.some(t => t.ownerId === tab.id && t.id === activeMemberId)}
                 active={tab.id === activeMemberId}
                 renaming={tab.id === renamingMemberId}
                 customTitle={tab.customTitle}
@@ -156,7 +169,21 @@ export const TabRail = memo(forwardRef<TabRailHandle, TabRailProps>(function Tab
   const listRef = useRef<HTMLDivElement | null>(null)
   const dropLineRef = useRef<HTMLDivElement | null>(null)
 
-  const items = useMemo(() => buildRailItems(tabs, groups), [tabs, groups])
+  const items = useMemo(() => {
+    const folded = new Set(tabs.filter(t => t.childrenCollapsed).map(t => t.id))
+    const children = new Map<string, string[]>()
+    for (const t of tabs) if (t.ownerId) {
+      const ids = children.get(t.ownerId) ?? []
+      ids.push(t.id)
+      children.set(t.ownerId, ids)
+    }
+    const rows = tabs.map(t => {
+      if (t.ownerId && folded.has(t.ownerId)) return { ...t, hiddenByOwner: true }
+      const members = children.get(t.id)
+      return members ? { ...t, childCount: members.length, familyKey: [t.id, ...members].join(' ') } : t
+    })
+    return buildRailItems(rows, groups)
+  }, [tabs, groups])
 
   const { drag, rowHandlers, groupHandlers } = useMemo(() => {
     const rowElement = (id: string): HTMLElement | null =>
@@ -200,6 +227,7 @@ export const TabRail = memo(forwardRef<TabRailHandle, TabRailProps>(function Tab
       dropGroup: (id, before) => latest.current.onMoveGroup(id, before)
     })
     const rowHandlers: TabRowHandlers = {
+      onToggleChildren: id => latest.current.onToggleChildren(id),
       onClick: (id) => {
         if (!drag.suppressClick) latest.current.onSwitch(id)
       },
@@ -334,7 +362,7 @@ export const TabRail = memo(forwardRef<TabRailHandle, TabRailProps>(function Tab
 
   // A tab closing or a group opening under a lifted drag leaves the frozen layout stale: put the drag back.
   const structure = useMemo(
-    () => `${tabs.map((tab) => `${tab.id}:${tab.groupId ?? ''}`).join()}|${groups.map((group) => `${group.id}:${group.collapsed ? 1 : 0}`).join()}`,
+    () => `${tabs.map((tab) => `${tab.id}:${tab.groupId ?? ''}:${tab.ownerId ?? ''}:${!!tab.childrenCollapsed}`).join()}|${groups.map((group) => `${group.id}:${group.collapsed ? 1 : 0}`).join()}`,
     [tabs, groups]
   )
   useEffect(() => {
@@ -376,11 +404,17 @@ export const TabRail = memo(forwardRef<TabRailHandle, TabRailProps>(function Tab
       {/* Inner relative stack so the drop line scrolls with the rows. */}
       <div className="relative flex flex-col gap-0.5">
         {items.map((item) =>
-          item.kind === 'tab' ? (
+          item.kind === 'tab' ? item.tab.hiddenByOwner ? null : (
             <TabRow
               key={item.tab.id}
               id={item.tab.id}
-              index={tabs.indexOf(item.tab)}
+              index={tabs.findIndex(t => t.id === item.tab.id)}
+              familyMismatch={item.tab.familyMismatch}
+              familyKey={item.tab.familyKey}
+              ownerId={item.tab.ownerId}
+              childCount={item.tab.childCount}
+              childrenCollapsed={item.tab.childrenCollapsed}
+              activeChild={!!item.tab.childrenCollapsed && tabs.some(t => t.ownerId === item.tab.id && t.id === activeId)}
               active={item.tab.id === activeId}
               renaming={item.tab.id === renamingId}
               customTitle={item.tab.customTitle}

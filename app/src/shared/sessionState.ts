@@ -51,6 +51,9 @@ export interface SessionTabState {
   GroupId?: string
   /** The user placed this tab, so automatic grouping leaves it alone. */
   Pinned?: boolean
+  FamilySession?: string
+  OwnerIndex?: number
+  ChildrenCollapsed?: boolean
 }
 
 /** One tab group in `session-state.json`. */
@@ -79,6 +82,8 @@ export interface SessionState {
 
 /** One tab the renderer reports as currently open, in left-to-right order (main has no tab-order state of its own). */
 export interface RendererTabSnapshot {
+  familySession?: string
+  requestTicket?: string
   id: string
   shellId?: string
   /** Name the user gave the tab, if any. */
@@ -87,6 +92,8 @@ export interface RendererTabSnapshot {
   groupId?: string
   /** The user placed this tab. */
   manual?: boolean
+  ownerIndex?: number
+  childrenCollapsed?: boolean
 }
 
 /** A tab group as the renderer reports it. */
@@ -119,6 +126,8 @@ export interface RestoreTab {
   /** Id from `RestorePayload.groups`; the renderer maps it to a fresh group id. */
   groupId?: string
   manual?: boolean
+  ownerIndex?: number
+  childrenCollapsed?: boolean
 }
 
 /** One group to recreate on startup. */
@@ -162,6 +171,9 @@ export function isValidRendererSnapshot(value: unknown): value is RendererSessio
   const ids = new Set<string>()
   for (const tab of snapshot.tabs) {
     if (!tab || !isSessionId(tab.id)) return false
+    if (tab.requestTicket !== undefined && !isSessionId(tab.requestTicket)) return false
+    if (tab.ownerIndex !== undefined && (!Number.isInteger(tab.ownerIndex) || tab.ownerIndex < 0 || tab.ownerIndex >= ids.size || snapshot.tabs[tab.ownerIndex]?.ownerIndex !== undefined || snapshot.tabs[tab.ownerIndex]?.groupId !== tab.groupId)) return false
+    if (tab.childrenCollapsed !== undefined && typeof tab.childrenCollapsed !== 'boolean') return false
     if (tab.groupId !== undefined && (typeof tab.groupId !== 'string' || !groupIds.has(tab.groupId))) return false
     if (tab.manual !== undefined && typeof tab.manual !== 'boolean') return false
     if (tab.shellId !== undefined && (typeof tab.shellId !== 'string' || tab.shellId.length > 128)) return false

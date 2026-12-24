@@ -224,7 +224,7 @@ async function setupApp(tabs = [{ id: 'tab-1' }, { id: 'tab-2' }], groups = [], 
         onStateChange: () => () => {},
         getAccentColor: () => { const request = deferred(); accentRequests.push(request); return request.promise }
       },
-      session: { getRestorePayload: () => (options.ready ? Promise.resolve(null) : new Promise(() => {})), pushSnapshot() {} },
+      session: { onFamilyMismatch: () => () => {}, onNewChild: () => () => {}, getRestorePayload: () => (options.ready ? Promise.resolve(null) : new Promise(() => {})), pushSnapshot() {} },
       pty: { getCwd(id) { const request = deferred(); cwdRequests.push({ id, ...request }); return request.promise } },
       app: { requestQuit() {} }
     },

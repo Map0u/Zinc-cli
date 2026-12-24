@@ -6,6 +6,17 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-24
+
+### Added
+
+- Organize related terminals under an owner tab. Attach existing tabs or start a new Claude session, collapse the set without pausing work, and detach members without closing them.
+- Local Claude Code sessions can request a new member tab or look up related sessions using a Windows named pipe. See [Session families](docs/session-families.md).
+
+### Fixed
+
+- Reconnect to a live Claude background handoff even if it is still waiting at the first prompt and has not yet written its own transcript.
+
 ## [0.8.8] - 2026-12-24
 
 ### Fixed
